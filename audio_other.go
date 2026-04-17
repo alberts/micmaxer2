@@ -10,14 +10,25 @@ func getSystemInputLevel(deviceID string) (int, error) {
 	return 0, fmt.Errorf("reading input device volume is only supported on macOS")
 }
 
-// startVolumeChangeListener is not implemented for non-Darwin systems
-func startVolumeChangeListener() error {
+// syncVolumeChangeListeners is not implemented for non-Darwin systems
+func syncVolumeChangeListeners(deviceIDs []string) error {
+	_ = deviceIDs
 	return fmt.Errorf("volume change listener is only supported on macOS")
 }
 
-// stopVolumeChangeListener is not implemented for non-Darwin systems
-func stopVolumeChangeListener() error {
+// stopVolumeChangeListeners is not implemented for non-Darwin systems
+func stopVolumeChangeListeners() error {
 	return fmt.Errorf("volume change listener is only supported on macOS")
+}
+
+// startAudioHardwareListener is not implemented for non-Darwin systems
+func startAudioHardwareListener() error {
+	return fmt.Errorf("audio hardware listener is only supported on macOS")
+}
+
+// stopAudioHardwareListener is not implemented for non-Darwin systems
+func stopAudioHardwareListener() error {
+	return fmt.Errorf("audio hardware listener is only supported on macOS")
 }
 
 // setSystemInputLevel is not implemented for non-Darwin systems
@@ -34,4 +45,9 @@ func saveCheckedDevices(deviceIDs []string) {
 func loadCheckedDevices() ([]string, error) {
 	// Return empty list on non-Darwin systems
 	return []string{}, nil
+}
+
+// getDefaultInputDeviceID is not implemented for non-Darwin systems
+func getDefaultInputDeviceID() (string, error) {
+	return "", fmt.Errorf("default input device lookup is only supported on macOS")
 }

@@ -7,33 +7,71 @@ package main
 #cgo LDFLAGS: -framework CoreAudio -framework Foundation
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
-#include <stdio.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 
-// Forward declaration of Go callback
-extern void goVolumeChangeCallback(float volume, int muted);
+extern void goVolumeChangeCallback(char* deviceUID, float volume, int muted);
+extern void goAudioHardwareChangeCallback(void);
 
-// Mutex for thread safety
 static pthread_mutex_t listenerMutex = PTHREAD_MUTEX_INITIALIZER;
+static AudioDeviceID* monitoredInputDeviceIDs = NULL;
+static size_t monitoredInputDeviceCount = 0;
+static int hardwareListenerRegistered = 0;
 
-// Property listener callback function
+static char* copyDeviceUID(AudioDeviceID deviceID);
+static AudioDeviceID getAudioDeviceIDFromUID(const char* deviceUID);
+
+static AudioDeviceID getDefaultInputDeviceObjectID() {
+    AudioDeviceID deviceID;
+    UInt32 size = sizeof(AudioDeviceID);
+
+    AudioObjectPropertyAddress propertyAddress = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    OSStatus status = AudioObjectGetPropertyData(
+        kAudioObjectSystemObject,
+        &propertyAddress,
+        0,
+        NULL,
+        &size,
+        &deviceID
+    );
+
+    if (status != noErr || deviceID == kAudioDeviceUnknown) {
+        return kAudioDeviceUnknown;
+    }
+
+    return deviceID;
+}
+
 static OSStatus volumeChangeListener(
     AudioObjectID inObjectID,
     UInt32 inNumberAddresses,
     const AudioObjectPropertyAddress inAddresses[],
     void *inClientData
 ) {
-    // Lock mutex for thread safety
-    pthread_mutex_lock(&listenerMutex);
-
-    // Get the current volume
     Float32 volume = 0.0;
+    UInt32 muted = 0;
     UInt32 size = sizeof(Float32);
+    char* deviceUID = copyDeviceUID((AudioDeviceID)inObjectID);
+
     AudioObjectPropertyAddress volumeAddress = {
         kAudioDevicePropertyVolumeScalar,
         kAudioDevicePropertyScopeInput,
         kAudioObjectPropertyElementMain
     };
+
+    AudioObjectPropertyAddress muteAddress = {
+        kAudioDevicePropertyMute,
+        kAudioDevicePropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+
+    pthread_mutex_lock(&listenerMutex);
 
     OSStatus status = AudioObjectGetPropertyData(
         inObjectID,
@@ -43,14 +81,6 @@ static OSStatus volumeChangeListener(
         &size,
         &volume
     );
-
-    // Get mute state
-    UInt32 muted = 0;
-    AudioObjectPropertyAddress muteAddress = {
-        kAudioDevicePropertyMute,
-        kAudioDevicePropertyScopeInput,
-        kAudioObjectPropertyElementMain
-    };
 
     size = sizeof(UInt32);
     AudioObjectGetPropertyData(
@@ -62,48 +92,27 @@ static OSStatus volumeChangeListener(
         &muted
     );
 
-    // Call Go callback with the new values
-    if (status == noErr) {
-        goVolumeChangeCallback(volume, muted);
+    pthread_mutex_unlock(&listenerMutex);
+
+    if (status == noErr && deviceUID != NULL) {
+        goVolumeChangeCallback(deviceUID, volume, muted ? 1 : 0);
     }
 
-    pthread_mutex_unlock(&listenerMutex);
+    if (deviceUID != NULL) {
+        free(deviceUID);
+    }
+
     return noErr;
 }
 
-// Register volume change listener for the default input device
-static int registerVolumeChangeListener() {
-    AudioDeviceID deviceID;
-    UInt32 size = sizeof(AudioDeviceID);
-
-    // Get the default input device
-    AudioObjectPropertyAddress defaultDeviceAddress = {
-        kAudioHardwarePropertyDefaultInputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-
-    OSStatus status = AudioObjectGetPropertyData(
-        kAudioObjectSystemObject,
-        &defaultDeviceAddress,
-        0,
-        NULL,
-        &size,
-        &deviceID
-    );
-
-    if (status != noErr || deviceID == kAudioDeviceUnknown) {
-        return -1; // Error getting device
-    }
-
-    // Register listener for volume changes
+static int addVolumeListeners(AudioDeviceID deviceID) {
     AudioObjectPropertyAddress volumeAddress = {
         kAudioDevicePropertyVolumeScalar,
         kAudioDevicePropertyScopeInput,
         kAudioObjectPropertyElementMain
     };
 
-    status = AudioObjectAddPropertyListener(
+    OSStatus status = AudioObjectAddPropertyListener(
         deviceID,
         &volumeAddress,
         volumeChangeListener,
@@ -111,10 +120,9 @@ static int registerVolumeChangeListener() {
     );
 
     if (status != noErr) {
-        return -2; // Error adding volume listener
+        return -2;
     }
 
-    // Register listener for mute changes
     AudioObjectPropertyAddress muteAddress = {
         kAudioDevicePropertyMute,
         kAudioDevicePropertyScopeInput,
@@ -129,45 +137,19 @@ static int registerVolumeChangeListener() {
     );
 
     if (status != noErr) {
-        // Remove the volume listener if mute listener fails
         AudioObjectRemovePropertyListener(
             deviceID,
             &volumeAddress,
             volumeChangeListener,
             NULL
         );
-        return -3; // Error adding mute listener
+        return -3;
     }
 
-    return 0; // Success
+    return 0;
 }
 
-// Unregister volume change listener
-static int unregisterVolumeChangeListener() {
-    AudioDeviceID deviceID;
-    UInt32 size = sizeof(AudioDeviceID);
-
-    // Get the default input device
-    AudioObjectPropertyAddress defaultDeviceAddress = {
-        kAudioHardwarePropertyDefaultInputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-
-    OSStatus status = AudioObjectGetPropertyData(
-        kAudioObjectSystemObject,
-        &defaultDeviceAddress,
-        0,
-        NULL,
-        &size,
-        &deviceID
-    );
-
-    if (status != noErr || deviceID == kAudioDeviceUnknown) {
-        return -1; // Error getting device
-    }
-
-    // Remove volume listener
+static void removeVolumeListeners(AudioDeviceID deviceID) {
     AudioObjectPropertyAddress volumeAddress = {
         kAudioDevicePropertyVolumeScalar,
         kAudioDevicePropertyScopeInput,
@@ -181,7 +163,6 @@ static int unregisterVolumeChangeListener() {
         NULL
     );
 
-    // Remove mute listener
     AudioObjectPropertyAddress muteAddress = {
         kAudioDevicePropertyMute,
         kAudioDevicePropertyScopeInput,
@@ -194,8 +175,233 @@ static int unregisterVolumeChangeListener() {
         volumeChangeListener,
         NULL
     );
+}
 
-    return 0; // Success
+static int hasMonitoredInputDevice(AudioDeviceID deviceID) {
+    for (size_t i = 0; i < monitoredInputDeviceCount; i++) {
+        if (monitoredInputDeviceIDs[i] == deviceID) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int appendMonitoredInputDevice(AudioDeviceID deviceID) {
+    AudioDeviceID* resizedDevices = (AudioDeviceID*)realloc(
+        monitoredInputDeviceIDs,
+        (monitoredInputDeviceCount + 1) * sizeof(AudioDeviceID)
+    );
+    if (resizedDevices == NULL) {
+        return -4;
+    }
+
+    monitoredInputDeviceIDs = resizedDevices;
+    monitoredInputDeviceIDs[monitoredInputDeviceCount] = deviceID;
+    monitoredInputDeviceCount++;
+    return 0;
+}
+
+static void clearTrackedVolumeListenersLocked() {
+    for (size_t i = 0; i < monitoredInputDeviceCount; i++) {
+        removeVolumeListeners(monitoredInputDeviceIDs[i]);
+    }
+
+    free(monitoredInputDeviceIDs);
+    monitoredInputDeviceIDs = NULL;
+    monitoredInputDeviceCount = 0;
+}
+
+static int registerVolumeChangeListenerForDeviceUID(const char* deviceUID) {
+    if (deviceUID == NULL) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&listenerMutex);
+
+    AudioDeviceID deviceID = getAudioDeviceIDFromUID(deviceUID);
+    if (deviceID == kAudioDeviceUnknown) {
+        pthread_mutex_unlock(&listenerMutex);
+        return -1;
+    }
+
+    if (hasMonitoredInputDevice(deviceID)) {
+        pthread_mutex_unlock(&listenerMutex);
+        return 0;
+    }
+
+    int result = addVolumeListeners(deviceID);
+    if (result != 0) {
+        pthread_mutex_unlock(&listenerMutex);
+        return result;
+    }
+
+    result = appendMonitoredInputDevice(deviceID);
+    if (result != 0) {
+        removeVolumeListeners(deviceID);
+    }
+
+    pthread_mutex_unlock(&listenerMutex);
+    return result;
+}
+
+static int unregisterAllVolumeChangeListeners() {
+    pthread_mutex_lock(&listenerMutex);
+    clearTrackedVolumeListenersLocked();
+    pthread_mutex_unlock(&listenerMutex);
+    return 0;
+}
+
+static OSStatus audioHardwareChangeListener(
+    AudioObjectID inObjectID,
+    UInt32 inNumberAddresses,
+    const AudioObjectPropertyAddress inAddresses[],
+    void *inClientData
+) {
+    goAudioHardwareChangeCallback();
+    return noErr;
+}
+
+static int registerAudioHardwareListener() {
+    pthread_mutex_lock(&listenerMutex);
+
+    if (hardwareListenerRegistered) {
+        pthread_mutex_unlock(&listenerMutex);
+        return 0;
+    }
+
+    AudioObjectPropertyAddress devicesAddress = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    OSStatus status = AudioObjectAddPropertyListener(
+        kAudioObjectSystemObject,
+        &devicesAddress,
+        audioHardwareChangeListener,
+        NULL
+    );
+
+    if (status != noErr) {
+        pthread_mutex_unlock(&listenerMutex);
+        return -1;
+    }
+
+    AudioObjectPropertyAddress defaultDeviceAddress = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    status = AudioObjectAddPropertyListener(
+        kAudioObjectSystemObject,
+        &defaultDeviceAddress,
+        audioHardwareChangeListener,
+        NULL
+    );
+
+    if (status != noErr) {
+        AudioObjectRemovePropertyListener(
+            kAudioObjectSystemObject,
+            &devicesAddress,
+            audioHardwareChangeListener,
+            NULL
+        );
+        pthread_mutex_unlock(&listenerMutex);
+        return -2;
+    }
+
+    hardwareListenerRegistered = 1;
+    pthread_mutex_unlock(&listenerMutex);
+    return 0;
+}
+
+static int unregisterAudioHardwareListener() {
+    pthread_mutex_lock(&listenerMutex);
+
+    if (!hardwareListenerRegistered) {
+        pthread_mutex_unlock(&listenerMutex);
+        return 0;
+    }
+
+    AudioObjectPropertyAddress devicesAddress = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    AudioObjectRemovePropertyListener(
+        kAudioObjectSystemObject,
+        &devicesAddress,
+        audioHardwareChangeListener,
+        NULL
+    );
+
+    AudioObjectPropertyAddress defaultDeviceAddress = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    AudioObjectRemovePropertyListener(
+        kAudioObjectSystemObject,
+        &defaultDeviceAddress,
+        audioHardwareChangeListener,
+        NULL
+    );
+
+    hardwareListenerRegistered = 0;
+    pthread_mutex_unlock(&listenerMutex);
+    return 0;
+}
+
+static char* copyDeviceUID(AudioDeviceID deviceID) {
+    if (deviceID == kAudioDeviceUnknown) {
+        return NULL;
+    }
+
+    AudioObjectPropertyAddress propertyAddress = {
+        kAudioDevicePropertyDeviceUID,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    CFStringRef deviceUID = NULL;
+    UInt32 size = sizeof(CFStringRef);
+    OSStatus status = AudioObjectGetPropertyData(
+        deviceID,
+        &propertyAddress,
+        0,
+        NULL,
+        &size,
+        &deviceUID
+    );
+
+    if (status != noErr || deviceUID == NULL) {
+        return NULL;
+    }
+
+    CFIndex length = CFStringGetLength(deviceUID);
+    CFIndex maxSize = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
+    char* buffer = (char*)malloc(maxSize);
+    if (buffer == NULL) {
+        CFRelease(deviceUID);
+        return NULL;
+    }
+
+    if (!CFStringGetCString(deviceUID, buffer, maxSize, kCFStringEncodingUTF8)) {
+        CFRelease(deviceUID);
+        free(buffer);
+        return NULL;
+    }
+
+    CFRelease(deviceUID);
+    return buffer;
+}
+
+static char* copyDefaultInputDeviceUID() {
+    return copyDeviceUID(getDefaultInputDeviceObjectID());
 }
 
 // Get AudioDeviceID from a device UID string
@@ -204,13 +410,11 @@ static AudioDeviceID getAudioDeviceIDFromUID(const char* deviceUID) {
         return kAudioDeviceUnknown;
     }
 
-    // Create CFString from device UID
     CFStringRef uidString = CFStringCreateWithCString(NULL, deviceUID, kCFStringEncodingUTF8);
     if (uidString == NULL) {
         return kAudioDeviceUnknown;
     }
 
-    // Get all audio devices
     AudioObjectPropertyAddress propertyAddress = {
         kAudioHardwarePropertyDevices,
         kAudioObjectPropertyScopeGlobal,
@@ -233,6 +437,10 @@ static AudioDeviceID getAudioDeviceIDFromUID(const char* deviceUID) {
 
     UInt32 deviceCount = dataSize / sizeof(AudioDeviceID);
     AudioDeviceID* devices = (AudioDeviceID*)malloc(dataSize);
+    if (devices == NULL) {
+        CFRelease(uidString);
+        return kAudioDeviceUnknown;
+    }
 
     status = AudioObjectGetPropertyData(
         kAudioObjectSystemObject,
@@ -251,9 +459,7 @@ static AudioDeviceID getAudioDeviceIDFromUID(const char* deviceUID) {
 
     AudioDeviceID foundDevice = kAudioDeviceUnknown;
 
-    // Check each device for matching UID
     for (UInt32 i = 0; i < deviceCount; i++) {
-        // Get device UID
         propertyAddress.mSelector = kAudioDevicePropertyDeviceUID;
         propertyAddress.mScope = kAudioObjectPropertyScopeGlobal;
 
@@ -269,7 +475,6 @@ static AudioDeviceID getAudioDeviceIDFromUID(const char* deviceUID) {
         );
 
         if (status == noErr && deviceUIDStr != NULL) {
-            // Compare UIDs
             if (CFStringCompare(uidString, deviceUIDStr, 0) == kCFCompareEqualTo) {
                 foundDevice = devices[i];
                 CFRelease(deviceUIDStr);
@@ -284,14 +489,12 @@ static AudioDeviceID getAudioDeviceIDFromUID(const char* deviceUID) {
     return foundDevice;
 }
 
-// Get the volume scalar for a specific input device by UID
 static float getInputDeviceVolume(const char* deviceUID) {
     AudioDeviceID deviceID = getAudioDeviceIDFromUID(deviceUID);
     if (deviceID == kAudioDeviceUnknown) {
-        return -1.0; // Error getting device
+        return -1.0;
     }
 
-    // Check if the device has volume control on the input scope
     AudioObjectPropertyAddress propertyAddress = {
         kAudioDevicePropertyVolumeScalar,
         kAudioDevicePropertyScopeInput,
@@ -300,10 +503,9 @@ static float getInputDeviceVolume(const char* deviceUID) {
 
     Boolean hasProperty = AudioObjectHasProperty(deviceID, &propertyAddress);
     if (!hasProperty) {
-        return -1.0; // Device doesn't support volume control
+        return -1.0;
     }
 
-    // Get the volume scalar value (0.0 to 1.0)
     Float32 volume = 0.0;
     UInt32 size = sizeof(Float32);
     OSStatus status = AudioObjectGetPropertyData(
@@ -316,51 +518,32 @@ static float getInputDeviceVolume(const char* deviceUID) {
     );
 
     if (status != noErr) {
-        return -1.0; // Error getting volume
+        return -1.0;
     }
 
     return volume;
 }
 
-// Get the volume scalar for the default input device
 static float getDefaultInputDeviceVolume() {
-    AudioDeviceID deviceID;
-    UInt32 size = sizeof(AudioDeviceID);
+    AudioDeviceID deviceID = getDefaultInputDeviceObjectID();
+    if (deviceID == kAudioDeviceUnknown) {
+        return -1.0;
+    }
 
-    // Get the default input device using modern API
     AudioObjectPropertyAddress propertyAddress = {
-        kAudioHardwarePropertyDefaultInputDevice,
-        kAudioObjectPropertyScopeGlobal,
+        kAudioDevicePropertyVolumeScalar,
+        kAudioDevicePropertyScopeInput,
         kAudioObjectPropertyElementMain
     };
 
-    OSStatus status = AudioObjectGetPropertyData(
-        kAudioObjectSystemObject,
-        &propertyAddress,
-        0,
-        NULL,
-        &size,
-        &deviceID
-    );
-
-    if (status != noErr || deviceID == kAudioDeviceUnknown) {
-        return -1.0; // Error getting device
-    }
-
-    // Check if the device has volume control on the input scope
-    propertyAddress.mSelector = kAudioDevicePropertyVolumeScalar;
-    propertyAddress.mScope = kAudioDevicePropertyScopeInput;
-    propertyAddress.mElement = kAudioObjectPropertyElementMain;
-
     Boolean hasProperty = AudioObjectHasProperty(deviceID, &propertyAddress);
     if (!hasProperty) {
-        return -1.0; // Device doesn't support volume control
+        return -1.0;
     }
 
-    // Get the volume scalar value (0.0 to 1.0)
     Float32 volume = 0.0;
-    size = sizeof(Float32);
-    status = AudioObjectGetPropertyData(
+    UInt32 size = sizeof(Float32);
+    OSStatus status = AudioObjectGetPropertyData(
         deviceID,
         &propertyAddress,
         0,
@@ -370,20 +553,18 @@ static float getDefaultInputDeviceVolume() {
     );
 
     if (status != noErr) {
-        return -1.0; // Error getting volume
+        return -1.0;
     }
 
     return volume;
 }
 
-// Get the mute state for a specific input device by UID
 static int getInputDeviceMute(const char* deviceUID) {
     AudioDeviceID deviceID = getAudioDeviceIDFromUID(deviceUID);
     if (deviceID == kAudioDeviceUnknown) {
-        return -1; // Error getting device
+        return -1;
     }
 
-    // Check if the device has mute control
     AudioObjectPropertyAddress propertyAddress = {
         kAudioDevicePropertyMute,
         kAudioDevicePropertyScopeInput,
@@ -392,10 +573,9 @@ static int getInputDeviceMute(const char* deviceUID) {
 
     Boolean hasProperty = AudioObjectHasProperty(deviceID, &propertyAddress);
     if (!hasProperty) {
-        return -1; // Device doesn't support mute control
+        return -1;
     }
 
-    // Get the mute state
     UInt32 muted = 0;
     UInt32 size = sizeof(UInt32);
     OSStatus status = AudioObjectGetPropertyData(
@@ -408,51 +588,32 @@ static int getInputDeviceMute(const char* deviceUID) {
     );
 
     if (status != noErr) {
-        return -1; // Error getting mute state
+        return -1;
     }
 
     return muted ? 1 : 0;
 }
 
-// Get the mute state for the default input device
 static int getDefaultInputDeviceMute() {
-    AudioDeviceID deviceID;
-    UInt32 size = sizeof(AudioDeviceID);
+    AudioDeviceID deviceID = getDefaultInputDeviceObjectID();
+    if (deviceID == kAudioDeviceUnknown) {
+        return -1;
+    }
 
-    // Get the default input device using modern API
     AudioObjectPropertyAddress propertyAddress = {
-        kAudioHardwarePropertyDefaultInputDevice,
-        kAudioObjectPropertyScopeGlobal,
+        kAudioDevicePropertyMute,
+        kAudioDevicePropertyScopeInput,
         kAudioObjectPropertyElementMain
     };
 
-    OSStatus status = AudioObjectGetPropertyData(
-        kAudioObjectSystemObject,
-        &propertyAddress,
-        0,
-        NULL,
-        &size,
-        &deviceID
-    );
-
-    if (status != noErr || deviceID == kAudioDeviceUnknown) {
-        return -1; // Error getting device
-    }
-
-    // Check if the device has mute control
-    propertyAddress.mSelector = kAudioDevicePropertyMute;
-    propertyAddress.mScope = kAudioDevicePropertyScopeInput;
-    propertyAddress.mElement = kAudioObjectPropertyElementMain;
-
     Boolean hasProperty = AudioObjectHasProperty(deviceID, &propertyAddress);
     if (!hasProperty) {
-        return -1; // Device doesn't support mute control
+        return -1;
     }
 
-    // Get the mute state
     UInt32 muted = 0;
-    size = sizeof(UInt32);
-    status = AudioObjectGetPropertyData(
+    UInt32 size = sizeof(UInt32);
+    OSStatus status = AudioObjectGetPropertyData(
         deviceID,
         &propertyAddress,
         0,
@@ -462,33 +623,29 @@ static int getDefaultInputDeviceMute() {
     );
 
     if (status != noErr) {
-        return -1; // Error getting mute state
+        return -1;
     }
 
     return muted ? 1 : 0;
 }
 
-// Set the volume scalar for a specific input device by UID
 static int setInputDeviceVolume(const char* deviceUID, float volume) {
     AudioDeviceID deviceID = getAudioDeviceIDFromUID(deviceUID);
     if (deviceID == kAudioDeviceUnknown) {
-        return -1; // Error getting device
+        return -1;
     }
 
-    // Set up the property address for volume
     AudioObjectPropertyAddress propertyAddress = {
         kAudioDevicePropertyVolumeScalar,
         kAudioDevicePropertyScopeInput,
         kAudioObjectPropertyElementMain
     };
 
-    // Check if the device has volume control
     Boolean hasProperty = AudioObjectHasProperty(deviceID, &propertyAddress);
     if (!hasProperty) {
-        return -2; // Device doesn't support volume control
+        return -2;
     }
 
-    // Set the volume scalar value (0.0 to 1.0)
     Float32 volumeValue = volume;
     OSStatus status = AudioObjectSetPropertyData(
         deviceID,
@@ -500,51 +657,31 @@ static int setInputDeviceVolume(const char* deviceUID, float volume) {
     );
 
     if (status != noErr) {
-        return -3; // Error setting volume
+        return -3;
     }
 
-    return 0; // Success
+    return 0;
 }
 
-// Set the volume scalar for the default input device
 static int setDefaultInputDeviceVolume(float volume) {
-    AudioDeviceID deviceID;
-    UInt32 size = sizeof(AudioDeviceID);
+    AudioDeviceID deviceID = getDefaultInputDeviceObjectID();
+    if (deviceID == kAudioDeviceUnknown) {
+        return -1;
+    }
 
-    // Get the default input device
     AudioObjectPropertyAddress propertyAddress = {
-        kAudioHardwarePropertyDefaultInputDevice,
-        kAudioObjectPropertyScopeGlobal,
+        kAudioDevicePropertyVolumeScalar,
+        kAudioDevicePropertyScopeInput,
         kAudioObjectPropertyElementMain
     };
 
-    OSStatus status = AudioObjectGetPropertyData(
-        kAudioObjectSystemObject,
-        &propertyAddress,
-        0,
-        NULL,
-        &size,
-        &deviceID
-    );
-
-    if (status != noErr || deviceID == kAudioDeviceUnknown) {
-        return -1; // Error getting device
-    }
-
-    // Set up the property address for volume
-    propertyAddress.mSelector = kAudioDevicePropertyVolumeScalar;
-    propertyAddress.mScope = kAudioDevicePropertyScopeInput;
-    propertyAddress.mElement = kAudioObjectPropertyElementMain;
-
-    // Check if the device has volume control
     Boolean hasProperty = AudioObjectHasProperty(deviceID, &propertyAddress);
     if (!hasProperty) {
-        return -2; // Device doesn't support volume control
+        return -2;
     }
 
-    // Set the volume scalar value (0.0 to 1.0)
     Float32 volumeValue = volume;
-    status = AudioObjectSetPropertyData(
+    OSStatus status = AudioObjectSetPropertyData(
         deviceID,
         &propertyAddress,
         0,
@@ -554,23 +691,19 @@ static int setDefaultInputDeviceVolume(float volume) {
     );
 
     if (status != noErr) {
-        return -3; // Error setting volume
+        return -3;
     }
 
-    return 0; // Success
+    return 0;
 }
 
-// Save checked device IDs to user preferences
 static void saveCheckedDevices(const char** deviceIDs, int count) {
-    // Create the app ID for preferences
     CFStringRef appID = CFStringCreateWithCString(NULL, "com.micmaxer2.app", kCFStringEncodingUTF8);
     CFStringRef key = CFStringCreateWithCString(NULL, "CheckedAudioDevices", kCFStringEncodingUTF8);
 
     if (count == 0) {
-        // Remove the preference if no devices are checked
         CFPreferencesSetAppValue(key, NULL, appID);
     } else {
-        // Create an array to store device IDs
         CFMutableArrayRef deviceArray = CFArrayCreateMutable(NULL, count, &kCFTypeArrayCallBacks);
 
         for (int i = 0; i < count; i++) {
@@ -579,39 +712,32 @@ static void saveCheckedDevices(const char** deviceIDs, int count) {
             CFRelease(deviceID);
         }
 
-        // Save to preferences
         CFPreferencesSetAppValue(key, deviceArray, appID);
         CFRelease(deviceArray);
     }
 
-    // Synchronize to disk
     CFPreferencesAppSynchronize(appID);
 
     CFRelease(key);
     CFRelease(appID);
 }
 
-// Load checked device IDs from user preferences
-// Returns the number of device IDs loaded, -1 on error
-// Caller must free the returned strings and array
 static int loadCheckedDevices(char*** deviceIDs) {
     CFStringRef appID = CFStringCreateWithCString(NULL, "com.micmaxer2.app", kCFStringEncodingUTF8);
     CFStringRef key = CFStringCreateWithCString(NULL, "CheckedAudioDevices", kCFStringEncodingUTF8);
 
-    // Get the array from preferences
     CFArrayRef deviceArray = (CFArrayRef)CFPreferencesCopyAppValue(key, appID);
 
     CFRelease(key);
     CFRelease(appID);
 
     if (deviceArray == NULL) {
-        return 0; // No saved preferences
+        return 0;
     }
 
-    // Check if it's actually an array
     if (CFGetTypeID(deviceArray) != CFArrayGetTypeID()) {
         CFRelease(deviceArray);
-        return -1; // Invalid data type
+        return -1;
     }
 
     CFIndex count = CFArrayGetCount(deviceArray);
@@ -620,22 +746,24 @@ static int loadCheckedDevices(char*** deviceIDs) {
         return 0;
     }
 
-    // Allocate memory for device IDs
     *deviceIDs = (char**)malloc(count * sizeof(char*));
+    if (*deviceIDs == NULL) {
+        CFRelease(deviceArray);
+        return -1;
+    }
 
     int validCount = 0;
     for (CFIndex i = 0; i < count; i++) {
         CFStringRef deviceID = (CFStringRef)CFArrayGetValueAtIndex(deviceArray, i);
         if (CFGetTypeID(deviceID) == CFStringGetTypeID()) {
-            // Convert CFString to C string
             CFIndex length = CFStringGetLength(deviceID);
             CFIndex maxSize = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
             char* buffer = (char*)malloc(maxSize);
 
-            if (CFStringGetCString(deviceID, buffer, maxSize, kCFStringEncodingUTF8)) {
+            if (buffer != NULL && CFStringGetCString(deviceID, buffer, maxSize, kCFStringEncodingUTF8)) {
                 (*deviceIDs)[validCount] = buffer;
                 validCount++;
-            } else {
+            } else if (buffer != NULL) {
                 free(buffer);
             }
         }
@@ -652,101 +780,177 @@ import (
 	"unsafe"
 )
 
-// goVolumeChangeCallback is called from C when volume or mute state changes
-//
+var (
+	rawRegisterVolumeChangeListener = func(deviceID string) int {
+		cDeviceID := C.CString(deviceID)
+		defer C.free(unsafe.Pointer(cDeviceID))
+		return int(C.registerVolumeChangeListenerForDeviceUID(cDeviceID))
+	}
+	rawClearVolumeChangeListeners = func() int {
+		return int(C.unregisterAllVolumeChangeListeners())
+	}
+	rawRegisterAudioHardwareListener = func() int {
+		return int(C.registerAudioHardwareListener())
+	}
+	rawUnregisterAudioHardwareListener = func() int {
+		return int(C.unregisterAudioHardwareListener())
+	}
+	rawCopyDefaultInputDeviceID = func() *C.char {
+		return C.copyDefaultInputDeviceUID()
+	}
+	rawGetDefaultInputDeviceVolume = func() float32 {
+		return float32(C.getDefaultInputDeviceVolume())
+	}
+	rawGetInputDeviceVolume = func(deviceID string) float32 {
+		cDeviceID := C.CString(deviceID)
+		defer C.free(unsafe.Pointer(cDeviceID))
+		return float32(C.getInputDeviceVolume(cDeviceID))
+	}
+	rawGetDefaultInputDeviceMute = func() int {
+		return int(C.getDefaultInputDeviceMute())
+	}
+	rawGetInputDeviceMute = func(deviceID string) int {
+		cDeviceID := C.CString(deviceID)
+		defer C.free(unsafe.Pointer(cDeviceID))
+		return int(C.getInputDeviceMute(cDeviceID))
+	}
+	rawSetDefaultInputDeviceVolume = func(volume float32) int {
+		return int(C.setDefaultInputDeviceVolume(C.float(volume)))
+	}
+	rawSetInputDeviceVolume = func(deviceID string, volume float32) int {
+		cDeviceID := C.CString(deviceID)
+		defer C.free(unsafe.Pointer(cDeviceID))
+		return int(C.setInputDeviceVolume(cDeviceID, C.float(volume)))
+	}
+)
+
 //export goVolumeChangeCallback
-func goVolumeChangeCallback(volume C.float, muted C.int) {
-	// Convert C types to Go types
-	volumeFloat := float32(volume)
-	isMuted := muted != 0
+func goVolumeChangeCallback(deviceUID *C.char, volume C.float, muted C.int) {
+	handleRawVolumeChangeCallback(C.GoString(deviceUID), float32(volume), int(muted))
+}
 
-	// Convert volume from 0.0-1.0 to 0-100 scale
-	volumePercent := int(volumeFloat * 100)
+//export goAudioHardwareChangeCallback
+func goAudioHardwareChangeCallback() {
+	handleRawAudioHardwareChangeCallback()
+}
 
-	// Log the change
-	if isMuted {
-		log.Printf("[Volume Change Event] Input device is MUTED (volume setting: %d%%)", volumePercent)
-	} else {
-		log.Printf("[Volume Change Event] Input level changed to: %d%%", volumePercent)
+func handleRawVolumeChangeCallback(deviceID string, volume float32, muted int) {
+	handleVolumeChangeEvent(deviceID, volume, muted != 0)
+}
+
+func handleRawAudioHardwareChangeCallback() {
+	asyncRunner(handleAudioHardwareChangeEvent)
+}
+
+func syncVolumeChangeListeners(deviceIDs []string) error {
+	if err := clearVolumeChangeListeners(); err != nil {
+		return err
 	}
 
-	// Check if any device is selected in the menu
-	if hasSelectedDevice() && volumeFloat < 1.0 && !isMuted {
-		log.Printf("[Volume Change Event] Detected change on monitored device - resetting to 100%%")
-
-		// Schedule volume reset in a non-blocking goroutine
-		go func() {
-			// Set the volume back to 100% on the default device
-			if err := setSystemInputLevel("", 1.0); err != nil {
-				log.Printf("[Volume Change Event] Error resetting volume to 100%%: %v", err)
-			} else {
-				log.Printf("[Volume Change Event] Successfully reset volume to 100%%")
+	var firstErr error
+	for _, deviceID := range uniqueSortedStrings(deviceIDs) {
+		if err := registerVolumeChangeListenerForDevice(deviceID); err != nil {
+			deviceName := deviceNameByID(deviceID)
+			log.Printf("Live volume listener disabled for device '%s': %v", deviceName, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("failed to register live listener for device '%s': %w", deviceName, err)
 			}
-		}()
+		}
 	}
+
+	return firstErr
 }
 
-// startVolumeChangeListener registers a listener for volume change events
-func startVolumeChangeListener() error {
-	result := C.registerVolumeChangeListener()
-	switch result {
-	case 0:
-		log.Println("Successfully registered volume change listener")
-		return nil
-	case -1:
-		return fmt.Errorf("failed to get default input device")
-	case -2:
-		return fmt.Errorf("failed to register volume change listener")
-	case -3:
-		return fmt.Errorf("failed to register mute change listener")
-	default:
-		return fmt.Errorf("unknown error registering listener: %d", result)
+func stopVolumeChangeListeners() error {
+	if err := clearVolumeChangeListeners(); err != nil {
+		return err
 	}
-}
-
-// stopVolumeChangeListener unregisters the volume change listener
-func stopVolumeChangeListener() error {
-	result := C.unregisterVolumeChangeListener()
-	if result != 0 {
-		return fmt.Errorf("failed to unregister volume change listener")
-	}
-	log.Println("Successfully unregistered volume change listener")
+	log.Println("Successfully unregistered volume change listeners")
 	return nil
 }
 
-// getSystemInputLevel reads the input volume level from macOS audio device settings
-// without capturing any audio. Returns a value between 0-100.
+func clearVolumeChangeListeners() error {
+	result := rawClearVolumeChangeListeners()
+	if result != 0 {
+		return fmt.Errorf("failed to unregister volume change listeners")
+	}
+	return nil
+}
+
+func registerVolumeChangeListenerForDevice(deviceID string) error {
+	return registerVolumeChangeListenerError(rawRegisterVolumeChangeListener(deviceID))
+}
+
+func startAudioHardwareListener() error {
+	result := rawRegisterAudioHardwareListener()
+	switch result {
+	case 0:
+		return nil
+	case -1:
+		return fmt.Errorf("failed to register device topology listener")
+	case -2:
+		return fmt.Errorf("failed to register default input device listener")
+	default:
+		return fmt.Errorf("unknown error registering audio hardware listener: %d", result)
+	}
+}
+
+func stopAudioHardwareListener() error {
+	result := rawUnregisterAudioHardwareListener()
+	if result != 0 {
+		return fmt.Errorf("failed to unregister audio hardware listener")
+	}
+	return nil
+}
+
+func registerVolumeChangeListenerError(result int) error {
+	switch result {
+	case 0:
+		return nil
+	case -1:
+		return fmt.Errorf("device is no longer available")
+	case -2:
+		return fmt.Errorf("failed to register volume listener")
+	case -3:
+		return fmt.Errorf("failed to register mute listener")
+	case -4:
+		return fmt.Errorf("failed to allocate listener tracking state")
+	default:
+		return fmt.Errorf("unknown error registering volume change listener: %d", result)
+	}
+}
+
+func getDefaultInputDeviceID() (string, error) {
+	cDeviceID := rawCopyDefaultInputDeviceID()
+	if cDeviceID == nil {
+		return "", fmt.Errorf("failed to get default input device UID")
+	}
+	defer C.free(unsafe.Pointer(cDeviceID))
+
+	return C.GoString(cDeviceID), nil
+}
+
 func getSystemInputLevel(deviceID string) (int, error) {
-	var volumeScalar C.float
-	var muteState C.int
+	var volumeScalar float32
+	var muteState int
 
-	// If deviceID is empty, use the default device
 	if deviceID == "" {
-		volumeScalar = C.getDefaultInputDeviceVolume()
-		muteState = C.getDefaultInputDeviceMute()
+		volumeScalar = rawGetDefaultInputDeviceVolume()
+		muteState = rawGetDefaultInputDeviceMute()
 	} else {
-		// Convert deviceID to C string and get volume for specific device
-		cDeviceID := C.CString(deviceID)
-		defer C.free(unsafe.Pointer(cDeviceID))
-
-		volumeScalar = C.getInputDeviceVolume(cDeviceID)
-		muteState = C.getInputDeviceMute(cDeviceID)
+		volumeScalar = rawGetInputDeviceVolume(deviceID)
+		muteState = rawGetInputDeviceMute(deviceID)
 	}
 
 	if volumeScalar < 0 {
 		return 0, fmt.Errorf("failed to get input device volume (device may not support volume control)")
 	}
 
-	// Check if device is muted
 	if muteState == 1 {
-		// Device is muted, return 0
 		return 0, nil
 	}
 
-	// Convert from 0.0-1.0 to 0-100 scale
 	volumePercent := int(volumeScalar * 100)
-
-	// Ensure the value is within bounds
 	if volumePercent < 0 {
 		volumePercent = 0
 	} else if volumePercent > 100 {
@@ -756,33 +960,23 @@ func getSystemInputLevel(deviceID string) (int, error) {
 	return volumePercent, nil
 }
 
-// setSystemInputLevel sets the input volume level for a specific input device
-// The deviceID parameter specifies which device to control (empty string for default device)
-// The volume parameter should be between 0.0 and 1.0
 func setSystemInputLevel(deviceID string, volume float32) error {
-	// Ensure volume is within bounds
 	if volume < 0.0 {
 		volume = 0.0
 	} else if volume > 1.0 {
 		volume = 1.0
 	}
 
-	var result C.int
-
-	// If deviceID is empty, use the default device
+	var result int
 	if deviceID == "" {
-		result = C.setDefaultInputDeviceVolume(C.float(volume))
+		result = rawSetDefaultInputDeviceVolume(volume)
 	} else {
-		// Convert deviceID to C string and set volume for specific device
-		cDeviceID := C.CString(deviceID)
-		defer C.free(unsafe.Pointer(cDeviceID))
-
-		result = C.setInputDeviceVolume(cDeviceID, C.float(volume))
+		result = rawSetInputDeviceVolume(deviceID, volume)
 	}
 
 	switch result {
 	case 0:
-		return nil // Success
+		return nil
 	case -1:
 		return fmt.Errorf("failed to get device")
 	case -2:
@@ -794,30 +988,24 @@ func setSystemInputLevel(deviceID string, volume float32) error {
 	}
 }
 
-// saveCheckedDevices saves the list of checked device IDs to user preferences
 func saveCheckedDevices(deviceIDs []string) {
 	if len(deviceIDs) == 0 {
-		// Call with NULL to remove the preference
 		C.saveCheckedDevices(nil, 0)
 		return
 	}
 
-	// Convert Go strings to C strings
 	cDeviceIDs := make([]*C.char, len(deviceIDs))
 	for i, id := range deviceIDs {
 		cDeviceIDs[i] = C.CString(id)
 	}
 
-	// Call the C function
 	C.saveCheckedDevices(&cDeviceIDs[0], C.int(len(deviceIDs)))
 
-	// Free the C strings
-	for _, cStr := range cDeviceIDs {
-		C.free(unsafe.Pointer(cStr))
+	for _, cDeviceID := range cDeviceIDs {
+		C.free(unsafe.Pointer(cDeviceID))
 	}
 }
 
-// loadCheckedDevices loads the list of checked device IDs from user preferences
 func loadCheckedDevices() ([]string, error) {
 	var cDeviceIDs **C.char
 	count := C.loadCheckedDevices(&cDeviceIDs)
@@ -830,20 +1018,14 @@ func loadCheckedDevices() ([]string, error) {
 		return []string{}, nil
 	}
 
-	// Convert C strings to Go strings
 	deviceIDs := make([]string, count)
-
-	// Create a slice from the C array
 	cSlice := (*[1 << 30]*C.char)(unsafe.Pointer(cDeviceIDs))[:count:count]
 
 	for i := 0; i < int(count); i++ {
 		deviceIDs[i] = C.GoString(cSlice[i])
-		// Free the C string
 		C.free(unsafe.Pointer(cSlice[i]))
 	}
 
-	// Free the array itself
 	C.free(unsafe.Pointer(cDeviceIDs))
-
 	return deviceIDs, nil
 }
