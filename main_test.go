@@ -335,20 +335,12 @@ func TestOnReadyBuildsTrayMenuAndHandlesQuitClick(t *testing.T) {
 		t.Fatalf("expected one separator, got %d", tray.separators)
 	}
 
-	if len(tray.menuItems) != 2 {
-		t.Fatalf("expected root and quit menu items, got %d", len(tray.menuItems))
+	expectedMenuItems := maxDeviceMenuSlots + 2
+	if len(tray.menuItems) != expectedMenuItems {
+		t.Fatalf("expected %d top-level menu items, got %d", expectedMenuItems, len(tray.menuItems))
 	}
 
-	rootItem := tray.menuItems[0]
-	if rootItem.title != "Audio Input Devices" {
-		t.Fatalf("unexpected root menu title: %q", rootItem.title)
-	}
-
-	if len(rootItem.subItems) != 2 {
-		t.Fatalf("expected empty-state and device submenu items, got %d", len(rootItem.subItems))
-	}
-
-	emptyItem := rootItem.subItems[0]
+	emptyItem := tray.menuItems[0]
 	if !emptyItem.disabled {
 		t.Fatalf("expected empty-state menu item to be disabled")
 	}
@@ -366,7 +358,11 @@ func TestOnReadyBuildsTrayMenuAndHandlesQuitClick(t *testing.T) {
 		t.Fatalf("unexpected device menu title: %q", deviceItem.title)
 	}
 
-	quitItem := tray.menuItems[1]
+	if deviceItem != tray.menuItems[1] {
+		t.Fatalf("expected first visible device to occupy the first top-level slot")
+	}
+
+	quitItem := tray.menuItems[len(tray.menuItems)-1]
 	quitItem.click()
 	quitItem.closeClicks()
 	waitForCondition(t, "tray quit handler", func() bool {
@@ -409,10 +405,12 @@ func TestScanSystemAudioInputDevicesSortsCopy(t *testing.T) {
 func TestSyncDeviceMenuAddsUpdatesAndHidesItems(t *testing.T) {
 	setupTestGlobals(t)
 
-	rootItem := newFakeTrayMenuItem("Audio Input Devices", "")
 	emptyItem := newFakeTrayMenuItem("No audio input devices detected", "")
-	state.deviceMenuRoot = rootItem
 	state.emptyDeviceMenuItem = emptyItem
+	slotOne := newFakeTrayMenuItem("", "Click to toggle")
+	slotTwo := newFakeTrayMenuItem("", "Click to toggle")
+	slotThree := newFakeTrayMenuItem("", "Click to toggle")
+	state.deviceMenuSlots = []trayMenuItem{slotOne, slotTwo, slotThree}
 	state.audioInputDevices = []audioInputDevice{
 		{ID: "one", Name: "One Mic", IsDefault: true},
 		{ID: "two", Name: "Two Mic", IsDefault: false},
@@ -426,11 +424,17 @@ func TestSyncDeviceMenuAddsUpdatesAndHidesItems(t *testing.T) {
 	}
 
 	oneItem := state.deviceMenuItems["one"].(*fakeTrayMenuItem)
+	if oneItem != slotOne {
+		t.Fatalf("expected first device to use first slot")
+	}
 	if oneItem.title != "✓ One Mic" {
 		t.Fatalf("unexpected first device title: %q", oneItem.title)
 	}
 
 	twoItem := state.deviceMenuItems["two"].(*fakeTrayMenuItem)
+	if twoItem != slotTwo {
+		t.Fatalf("expected second device to use second slot")
+	}
 	if twoItem.title != "   Two Mic" {
 		t.Fatalf("unexpected second device title: %q", twoItem.title)
 	}
@@ -444,12 +448,16 @@ func TestSyncDeviceMenuAddsUpdatesAndHidesItems(t *testing.T) {
 	}
 	syncDeviceMenu()
 
-	if !oneItem.hidden {
-		t.Fatalf("expected removed device menu item to be hidden")
+	if !slotTwo.hidden {
+		t.Fatalf("expected unused slot to be hidden after device removal")
 	}
 
-	if twoItem.title != "   Two Mic Renamed" {
-		t.Fatalf("expected existing menu item title update, got %q", twoItem.title)
+	renamedItem := state.deviceMenuItems["two"].(*fakeTrayMenuItem)
+	if renamedItem != slotOne {
+		t.Fatalf("expected remaining device to move into the first slot")
+	}
+	if renamedItem.title != "   Two Mic Renamed" {
+		t.Fatalf("expected device title update, got %q", renamedItem.title)
 	}
 
 	state.audioInputDevices = nil
@@ -458,6 +466,10 @@ func TestSyncDeviceMenuAddsUpdatesAndHidesItems(t *testing.T) {
 	if emptyItem.hidden {
 		t.Fatalf("expected empty-state item to be shown when no devices exist")
 	}
+
+	if !slotOne.hidden || !slotTwo.hidden || !slotThree.hidden {
+		t.Fatalf("expected all device slots to be hidden when no devices exist")
+	}
 }
 
 func TestHandleDeviceMenuClicksProcessesClicks(t *testing.T) {
@@ -465,10 +477,11 @@ func TestHandleDeviceMenuClicksProcessesClicks(t *testing.T) {
 
 	state.audioInputDevices = []audioInputDevice{{ID: "mic-1", Name: "USB Mic", IsDefault: true}}
 	item := newFakeTrayMenuItem("USB Mic", "Click to toggle")
+	state.deviceMenuItems["mic-1"] = item
 
 	done := make(chan struct{})
 	go func() {
-		handleDeviceMenuClicks(item, "mic-1")
+		handleDeviceMenuClicks(item)
 		close(done)
 	}()
 

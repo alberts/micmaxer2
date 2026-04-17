@@ -20,6 +20,7 @@ const (
 	volumeEnforcerInterval = 60 * time.Second
 	volumeResetDelay       = 0 * time.Second
 	targetVolumeLevel      = float32(1.0)
+	maxDeviceMenuSlots     = 16
 )
 
 type audioInputDevice struct {
@@ -32,7 +33,7 @@ type audioState struct {
 	mu                  sync.RWMutex
 	audioInputDevices   []audioInputDevice
 	deviceStates        map[string]bool
-	deviceMenuRoot      trayMenuItem
+	deviceMenuSlots     []trayMenuItem
 	emptyDeviceMenuItem trayMenuItem
 	deviceMenuItems     map[string]trayMenuItem
 	enforcerCancel      context.CancelFunc
@@ -64,7 +65,7 @@ func (systrayApp) Run(onReady func(), onExit func()) {
 }
 
 func (systrayApp) SetIcon(iconBytes []byte) {
-	systray.SetIcon(iconBytes)
+	systray.SetTemplateIcon(iconBytes, iconBytes)
 }
 
 func (systrayApp) SetTitle(title string) {
@@ -200,9 +201,15 @@ func onReady() {
 	tray.SetTooltip("MicMaxer")
 
 	state.mu.Lock()
-	state.deviceMenuRoot = tray.AddMenuItem("Audio Input Devices", "Toggle devices to keep their input volume maxed")
-	state.emptyDeviceMenuItem = state.deviceMenuRoot.AddSubMenuItem("No audio input devices detected", "")
+	state.emptyDeviceMenuItem = tray.AddMenuItem("No audio input devices detected", "")
 	state.emptyDeviceMenuItem.Disable()
+	state.deviceMenuSlots = make([]trayMenuItem, 0, maxDeviceMenuSlots)
+	for i := 0; i < maxDeviceMenuSlots; i++ {
+		item := tray.AddMenuItem("", "Click to toggle")
+		item.Hide()
+		state.deviceMenuSlots = append(state.deviceMenuSlots, item)
+		go handleDeviceMenuClicks(item)
+	}
 	state.mu.Unlock()
 
 	if err := refreshAudioInputDevices(); err != nil {
@@ -356,47 +363,64 @@ func syncDeviceMenu() {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
-	if state.deviceMenuRoot == nil || state.emptyDeviceMenuItem == nil {
+	if len(state.deviceMenuSlots) == 0 || state.emptyDeviceMenuItem == nil {
 		return
 	}
 
-	activeIDs := make(map[string]struct{}, len(state.audioInputDevices))
 	for _, device := range state.audioInputDevices {
-		activeIDs[device.ID] = struct{}{}
-
 		if _, exists := state.deviceStates[device.ID]; !exists {
 			state.deviceStates[device.ID] = false
 		}
+	}
 
+	for _, item := range state.deviceMenuSlots {
+		item.Hide()
+	}
+
+	displayedDevices := state.audioInputDevices
+	if len(displayedDevices) > len(state.deviceMenuSlots) {
+		log.Printf("Showing only the first %d of %d audio input devices in the tray menu",
+			len(state.deviceMenuSlots), len(displayedDevices))
+		displayedDevices = displayedDevices[:len(state.deviceMenuSlots)]
+	}
+
+	state.deviceMenuItems = make(map[string]trayMenuItem, len(displayedDevices))
+	for index, device := range displayedDevices {
 		title := getDeviceMenuTitle(device.Name, state.deviceStates[device.ID])
-		item, exists := state.deviceMenuItems[device.ID]
-		if !exists {
-			item = state.deviceMenuRoot.AddSubMenuItem(title, "Click to toggle")
-			state.deviceMenuItems[device.ID] = item
-			go handleDeviceMenuClicks(item, device.ID)
-		} else {
-			item.SetTitle(title)
-			item.Show()
-		}
+		item := state.deviceMenuSlots[index]
+		item.SetTitle(title)
+		item.Show()
+		state.deviceMenuItems[device.ID] = item
 	}
 
-	for deviceID, item := range state.deviceMenuItems {
-		if _, exists := activeIDs[deviceID]; !exists {
-			item.Hide()
-		}
-	}
-
-	if len(state.audioInputDevices) == 0 {
+	if len(displayedDevices) == 0 {
 		state.emptyDeviceMenuItem.Show()
 	} else {
 		state.emptyDeviceMenuItem.Hide()
 	}
 }
 
-func handleDeviceMenuClicks(item trayMenuItem, deviceID string) {
+func handleDeviceMenuClicks(item trayMenuItem) {
 	for range item.Clicked() {
+		deviceID, exists := deviceIDByMenuItem(item)
+		if !exists {
+			continue
+		}
 		toggleDeviceState(deviceID, item)
 	}
+}
+
+func deviceIDByMenuItem(item trayMenuItem) (string, bool) {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+
+	for deviceID, mappedItem := range state.deviceMenuItems {
+		if mappedItem == item {
+			return deviceID, true
+		}
+	}
+
+	return "", false
 }
 
 func toggleDeviceState(deviceID string, item trayMenuItem) {
