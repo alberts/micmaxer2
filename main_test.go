@@ -13,6 +13,11 @@ type levelSetCall struct {
 	volume   float32
 }
 
+const (
+	legacyBuiltInMicID = "4275696c74496e4d6963726f70686f6e65446576696365"
+	builtInMicUID      = "BuiltInMicrophoneDevice"
+)
+
 type fakeTrayApp struct {
 	runCalls   int
 	onReady    func()
@@ -375,7 +380,7 @@ func TestScanSystemAudioInputDevicesSortsCopy(t *testing.T) {
 
 	source := []audioInputDevice{
 		{ID: "2", Name: "Zulu", IsDefault: false},
-		{ID: "1", Name: "Bravo", IsDefault: true},
+		{ID: legacyBuiltInMicID, Name: "Bravo", IsDefault: true},
 		{ID: "3", Name: "Alpha", IsDefault: false},
 	}
 	systemCaptureDeviceScanner = func() ([]audioInputDevice, error) {
@@ -388,7 +393,7 @@ func TestScanSystemAudioInputDevicesSortsCopy(t *testing.T) {
 	}
 
 	expected := []audioInputDevice{
-		{ID: "1", Name: "Bravo", IsDefault: true},
+		{ID: builtInMicUID, Name: "Bravo", IsDefault: true},
 		{ID: "3", Name: "Alpha", IsDefault: false},
 		{ID: "2", Name: "Zulu", IsDefault: false},
 	}
@@ -399,6 +404,16 @@ func TestScanSystemAudioInputDevicesSortsCopy(t *testing.T) {
 	got[0].Name = "Changed"
 	if source[1].Name != "Bravo" {
 		t.Fatalf("expected scanSystemAudioInputDevices to return a copy, source was mutated: %#v", source)
+	}
+}
+
+func TestCanonicalizeAudioDeviceID(t *testing.T) {
+	if got := canonicalizeAudioDeviceID(legacyBuiltInMicID); got != builtInMicUID {
+		t.Fatalf("expected legacy malgo ID to normalize to Core Audio UID, got %q", got)
+	}
+
+	if got := canonicalizeAudioDeviceID("not-hex"); got != "not-hex" {
+		t.Fatalf("expected non-hex device ID to pass through, got %q", got)
 	}
 }
 
@@ -565,11 +580,11 @@ func TestLoadAndApplyDeviceStatesPreservesDisconnectedSelections(t *testing.T) {
 	setupTestGlobals(t)
 
 	state.audioInputDevices = []audioInputDevice{
-		{ID: "present", Name: "USB Mic", IsDefault: true},
+		{ID: builtInMicUID, Name: "USB Mic", IsDefault: true},
 	}
 
 	systemCheckedDevicesLoader = func() ([]string, error) {
-		return []string{"missing", "present"}, nil
+		return []string{"missing", legacyBuiltInMicID}, nil
 	}
 
 	var calls []levelSetCall
@@ -580,7 +595,7 @@ func TestLoadAndApplyDeviceStatesPreservesDisconnectedSelections(t *testing.T) {
 
 	loadAndApplyDeviceStates()
 
-	if !state.deviceStates["present"] {
+	if !state.deviceStates[builtInMicUID] {
 		t.Fatalf("expected connected device to remain selected")
 	}
 
@@ -588,7 +603,7 @@ func TestLoadAndApplyDeviceStatesPreservesDisconnectedSelections(t *testing.T) {
 		t.Fatalf("expected disconnected device to remain selected for future reconnects")
 	}
 
-	expectedCalls := []levelSetCall{{deviceID: "present", volume: targetVolumeLevel}}
+	expectedCalls := []levelSetCall{{deviceID: builtInMicUID, volume: targetVolumeLevel}}
 	if !reflect.DeepEqual(calls, expectedCalls) {
 		t.Fatalf("unexpected setter calls: got %#v want %#v", calls, expectedCalls)
 	}

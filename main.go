@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"sort"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gen2brain/malgo"
 	"github.com/getlantern/systray"
@@ -255,7 +258,11 @@ func getDeviceMenuTitle(deviceName string, enabled bool) string {
 }
 
 func getAudioInputLevel(deviceID string) (int, error) {
-	return systemInputLevelGetter(deviceID)
+	return systemInputLevelGetter(canonicalizeAudioDeviceID(deviceID))
+}
+
+func setAudioInputLevel(deviceID string, volume float32) error {
+	return systemInputLevelSetter(canonicalizeAudioDeviceID(deviceID), volume)
 }
 
 func scanSystemAudioInputDevices() ([]audioInputDevice, error) {
@@ -265,6 +272,7 @@ func scanSystemAudioInputDevices() ([]audioInputDevice, error) {
 	}
 
 	devices = append([]audioInputDevice(nil), devices...)
+	canonicalizeAudioInputDevices(devices)
 	sortAudioInputDevices(devices)
 	return devices, nil
 }
@@ -306,6 +314,28 @@ func sortAudioInputDevices(devices []audioInputDevice) {
 		}
 		return devices[i].ID < devices[j].ID
 	})
+}
+
+func canonicalizeAudioInputDevices(devices []audioInputDevice) {
+	for index := range devices {
+		devices[index].ID = canonicalizeAudioDeviceID(devices[index].ID)
+	}
+}
+
+func canonicalizeAudioDeviceID(deviceID string) string {
+	decoded, err := hex.DecodeString(deviceID)
+	if err != nil || len(decoded) == 0 || !utf8.Valid(decoded) {
+		return deviceID
+	}
+
+	normalizedID := string(decoded)
+	for _, r := range normalizedID {
+		if !unicode.IsPrint(r) {
+			return deviceID
+		}
+	}
+
+	return normalizedID
 }
 
 func refreshAudioInputDevices() error {
@@ -471,7 +501,12 @@ func loadAndApplyDeviceStates() {
 
 	log.Printf("Loaded %d saved device preference(s)", len(savedDeviceIDs))
 
-	uniqueDeviceIDs := uniqueSortedStrings(savedDeviceIDs)
+	normalizedDeviceIDs := make([]string, 0, len(savedDeviceIDs))
+	for _, deviceID := range savedDeviceIDs {
+		normalizedDeviceIDs = append(normalizedDeviceIDs, canonicalizeAudioDeviceID(deviceID))
+	}
+
+	uniqueDeviceIDs := uniqueSortedStrings(normalizedDeviceIDs)
 
 	state.mu.Lock()
 	for _, deviceID := range uniqueDeviceIDs {
@@ -565,7 +600,7 @@ func enforceVolumeSettings() {
 	state.mu.RUnlock()
 
 	for deviceID, deviceName := range checkedDevices {
-		if err := systemInputLevelSetter(deviceID, targetVolumeLevel); err != nil {
+		if err := setAudioInputLevel(deviceID, targetVolumeLevel); err != nil {
 			log.Printf("Periodic enforcer: error setting audio level to %d%% for device '%s': %v",
 				int(targetVolumeLevel*100), deviceName, err)
 		} else {
@@ -610,10 +645,16 @@ func selectedConnectedDeviceIDs() []string {
 }
 
 func syncSelectedVolumeChangeListeners() error {
-	return systemVolumeChangeListenersSync(selectedConnectedDeviceIDs())
+	deviceIDs := selectedConnectedDeviceIDs()
+	for index := range deviceIDs {
+		deviceIDs[index] = canonicalizeAudioDeviceID(deviceIDs[index])
+	}
+
+	return systemVolumeChangeListenersSync(uniqueSortedStrings(deviceIDs))
 }
 
 func handleVolumeChangeEvent(deviceID string, volume float32, isMuted bool) {
+	deviceID = canonicalizeAudioDeviceID(deviceID)
 	volumePercent := int(volume * 100)
 	deviceName := deviceNameByID(deviceID)
 
@@ -634,7 +675,7 @@ func handleVolumeChangeEvent(deviceID string, volume float32, isMuted bool) {
 			time.Sleep(volumeResetDelay)
 		}
 
-		if err := systemInputLevelSetter(deviceID, targetVolumeLevel); err != nil {
+		if err := setAudioInputLevel(deviceID, targetVolumeLevel); err != nil {
 			log.Printf("[Volume Change Event] Error resetting device '%s' to 100%%: %v", deviceName, err)
 		} else {
 			log.Printf("[Volume Change Event] Successfully reset device '%s' to 100%%", deviceName)
@@ -663,7 +704,7 @@ func applyTargetVolumeToDevice(deviceID string, deviceName string, source string
 		log.Printf("%s: audio input level for device '%s': %d%%", source, deviceName, level)
 	}
 
-	if err := systemInputLevelSetter(deviceID, targetVolumeLevel); err != nil {
+	if err := setAudioInputLevel(deviceID, targetVolumeLevel); err != nil {
 		log.Printf("%s: error setting audio level to %d%% for device '%s': %v",
 			source, int(targetVolumeLevel*100), deviceName, err)
 	} else {
