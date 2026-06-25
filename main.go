@@ -12,7 +12,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/gen2brain/malgo"
 	"github.com/getlantern/systray"
 )
 
@@ -20,16 +19,19 @@ import (
 var iconData embed.FS
 
 const (
-	volumeEnforcerInterval = 60 * time.Second
+	volumeEnforcerInterval = 15 * time.Second
 	volumeResetDelay       = 0 * time.Second
 	targetVolumeLevel      = float32(1.0)
 	maxDeviceMenuSlots     = 16
 )
 
+var volumeResetVerificationDelay = 1 * time.Second
+
 type audioInputDevice struct {
-	ID        string
-	Name      string
-	IsDefault bool
+	ID                    string
+	Name                  string
+	IsDefault             bool
+	SupportsVolumeControl bool
 }
 
 type audioState struct {
@@ -145,20 +147,22 @@ func newAudioState() *audioState {
 
 var state = newAudioState()
 
+var reconcileMu sync.Mutex
+
 var (
-	systemDeviceScanner                      = scanSystemAudioInputDevices
-	systemInputLevelGetter                   = getSystemInputLevel
-	systemInputLevelSetter                   = setSystemInputLevel
-	systemCheckedDevicesSaver                = saveCheckedDevices
-	systemCheckedDevicesLoader               = loadCheckedDevices
-	systemVolumeChangeListenersSync          = syncVolumeChangeListeners
-	systemVolumeChangeListenersStop          = stopVolumeChangeListeners
-	systemAudioHardwareListenerStart         = startAudioHardwareListener
-	systemAudioHardwareListenerStop          = stopAudioHardwareListener
-	systemCaptureDeviceScanner               = listSystemAudioInputDevices
-	systemTray                       trayApp = systrayApp{}
-	trayIconLoader                           = func() ([]byte, error) { return iconData.ReadFile("assets/icon.png") }
-	periodicTickerFactory                    = func(interval time.Duration) periodicTicker {
+	systemDeviceScanner             = scanSystemAudioInputDevices
+	systemInputLevelGetter          = getSystemInputLevel
+	systemEnsureInputMaxed          = ensureSystemInputMaxed
+	systemCheckedDevicesSaver       = saveCheckedDevices
+	systemCheckedDevicesLoader      = loadCheckedDevices
+	systemVolumeChangeListenersSync = syncSelectedVolumeChangeListeners
+	systemVolumeChangeListenersStop = stopVolumeChangeListeners
+	systemAudioHardwareListenerStart = startAudioHardwareListener
+	systemAudioHardwareListenerStop  = stopAudioHardwareListener
+	systemCaptureDeviceScanner      = listSystemAudioInputDevices
+	systemTray                trayApp = systrayApp{}
+	trayIconLoader                    = func() ([]byte, error) { return iconData.ReadFile("assets/icon.png") }
+	periodicTickerFactory             = func(interval time.Duration) periodicTicker {
 		return realPeriodicTicker{ticker: time.NewTicker(interval)}
 	}
 	periodicEnforcerStarter = startPeriodicVolumeEnforcer
@@ -171,13 +175,7 @@ func main() {
 	}
 
 	loadAndApplyDeviceStates()
-
-	if err := syncSelectedVolumeChangeListeners(); err != nil {
-		log.Printf("Error synchronizing live volume listeners: %v", err)
-		log.Println("Some live volume change events may be missed; periodic maintenance will still reapply settings")
-	} else {
-		log.Println("Live volume listeners are active")
-	}
+	reconcile("Startup")
 
 	if err := systemAudioHardwareListenerStart(); err != nil {
 		log.Printf("Error starting audio hardware listener: %v", err)
@@ -201,7 +199,7 @@ func onReady() {
 
 	tray.SetIcon(iconBytes)
 	tray.SetTitle("")
-	tray.SetTooltip("MicMaxer")
+	updateTrayStatus()
 
 	state.mu.Lock()
 	state.emptyDeviceMenuItem = tray.AddMenuItem("No audio input devices detected", "")
@@ -250,19 +248,46 @@ func onExit() {
 	log.Println("MicMaxer exited")
 }
 
-func getDeviceMenuTitle(deviceName string, enabled bool) string {
-	if enabled {
-		return "✓ " + deviceName
+func reconcile(reason string) {
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
+
+	if err := refreshAudioInputDevices(); err != nil {
+		log.Printf("%s: error refreshing audio devices: %v", reason, err)
 	}
-	return "   " + deviceName
+
+	if err := systemVolumeChangeListenersSync(); err != nil {
+		log.Printf("%s: error synchronizing live volume listeners: %v", reason, err)
+		if reason == "Startup" {
+			log.Println("Some live volume change events may be missed; periodic maintenance will still reapply settings")
+		}
+	} else if reason == "Startup" {
+		log.Println("Live volume listeners are active")
+	}
+
+	enforceVolumeSettings(reason)
+	updateTrayStatus()
+}
+
+func getDeviceMenuTitle(device audioInputDevice, enabled bool) string {
+	prefix := "   "
+	if enabled {
+		prefix = "✓ "
+	}
+
+	title := prefix + device.Name
+	if enabled && !device.SupportsVolumeControl {
+		title += " (fixed gain)"
+	}
+	return title
 }
 
 func getAudioInputLevel(deviceID string) (int, error) {
-	return systemInputLevelGetter(canonicalizeAudioDeviceID(deviceID))
+	return systemInputLevelGetter(deviceID)
 }
 
-func setAudioInputLevel(deviceID string, volume float32) error {
-	return systemInputLevelSetter(canonicalizeAudioDeviceID(deviceID), volume)
+func ensureInputMaxed(deviceID string) error {
+	return systemEnsureInputMaxed(deviceID, targetVolumeLevel)
 }
 
 func scanSystemAudioInputDevices() ([]audioInputDevice, error) {
@@ -272,35 +297,7 @@ func scanSystemAudioInputDevices() ([]audioInputDevice, error) {
 	}
 
 	devices = append([]audioInputDevice(nil), devices...)
-	canonicalizeAudioInputDevices(devices)
 	sortAudioInputDevices(devices)
-	return devices, nil
-}
-
-func listSystemAudioInputDevices() ([]audioInputDevice, error) {
-	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize audio context: %w", err)
-	}
-	defer func() {
-		_ = ctx.Uninit()
-		ctx.Free()
-	}()
-
-	infos, err := ctx.Devices(malgo.Capture)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get capture devices: %w", err)
-	}
-
-	devices := make([]audioInputDevice, 0, len(infos))
-	for _, info := range infos {
-		devices = append(devices, audioInputDevice{
-			ID:        info.ID.String(),
-			Name:      info.Name(),
-			IsDefault: info.IsDefault != 0,
-		})
-	}
-
 	return devices, nil
 }
 
@@ -316,13 +313,7 @@ func sortAudioInputDevices(devices []audioInputDevice) {
 	})
 }
 
-func canonicalizeAudioInputDevices(devices []audioInputDevice) {
-	for index := range devices {
-		devices[index].ID = canonicalizeAudioDeviceID(devices[index].ID)
-	}
-}
-
-func canonicalizeAudioDeviceID(deviceID string) string {
+func normalizeLegacyDeviceID(deviceID string) string {
 	decoded, err := hex.DecodeString(deviceID)
 	if err != nil || len(decoded) == 0 || !utf8.Valid(decoded) {
 		return deviceID
@@ -380,6 +371,7 @@ func logAudioInputDevices(devices []audioInputDevice) {
 		log.Printf("    Name: %s", device.Name)
 		log.Printf("    ID: %s", device.ID)
 		log.Printf("    Is Default: %v", device.IsDefault)
+		log.Printf("    Supports Volume Control: %v", device.SupportsVolumeControl)
 	}
 
 	if len(devices) == 0 {
@@ -416,7 +408,7 @@ func syncDeviceMenu() {
 
 	state.deviceMenuItems = make(map[string]trayMenuItem, len(displayedDevices))
 	for index, device := range displayedDevices {
-		title := getDeviceMenuTitle(device.Name, state.deviceStates[device.ID])
+		title := getDeviceMenuTitle(device, state.deviceStates[device.ID])
 		item := state.deviceMenuSlots[index]
 		item.SetTitle(title)
 		item.Show()
@@ -460,18 +452,28 @@ func toggleDeviceState(deviceID string, item trayMenuItem) {
 	state.deviceStates[deviceID] = newState
 	state.mu.Unlock()
 
-	deviceName := deviceNameByID(deviceID)
-	item.SetTitle(getDeviceMenuTitle(deviceName, newState))
-	log.Printf("Device '%s' toggled to: %v", deviceName, newState)
+	device, _ := connectedDeviceByID(deviceID)
+	item.SetTitle(getDeviceMenuTitle(device, newState))
+	log.Printf("Device '%s' toggled to: %v", deviceDisplayName(device, deviceID), newState)
 
 	saveDeviceStates()
-	if err := syncSelectedVolumeChangeListeners(); err != nil {
-		log.Printf("Error synchronizing live listeners after toggling device '%s': %v", deviceName, err)
-	}
 
 	if newState {
-		applyTargetVolumeToDevice(deviceID, deviceName, "User selection")
+		applyTargetVolumeToDevice(deviceID, deviceDisplayName(device, deviceID), "User selection")
 	}
+
+	if err := systemVolumeChangeListenersSync(); err != nil {
+		log.Printf("Error synchronizing live listeners after toggling device '%s': %v",
+			deviceDisplayName(device, deviceID), err)
+	}
+	updateTrayStatus()
+}
+
+func deviceDisplayName(device audioInputDevice, deviceID string) string {
+	if device.ID != "" {
+		return device.Name
+	}
+	return deviceNameByID(deviceID)
 }
 
 func deviceNameByID(deviceID string) string {
@@ -503,7 +505,7 @@ func loadAndApplyDeviceStates() {
 
 	normalizedDeviceIDs := make([]string, 0, len(savedDeviceIDs))
 	for _, deviceID := range savedDeviceIDs {
-		normalizedDeviceIDs = append(normalizedDeviceIDs, canonicalizeAudioDeviceID(deviceID))
+		normalizedDeviceIDs = append(normalizedDeviceIDs, normalizeLegacyDeviceID(deviceID))
 	}
 
 	uniqueDeviceIDs := uniqueSortedStrings(normalizedDeviceIDs)
@@ -565,48 +567,24 @@ func startPeriodicVolumeEnforcer() {
 				log.Println("Stopping periodic maintenance")
 				return
 			case <-ticker.C():
-				performPeriodicMaintenance()
+				reconcile("Periodic maintenance")
 			}
 		}
 	}()
 }
 
-func performPeriodicMaintenance() {
-	if err := refreshAudioInputDevices(); err != nil {
-		log.Printf("Periodic maintenance: error refreshing audio devices: %v", err)
-	}
-
-	if err := syncSelectedVolumeChangeListeners(); err != nil {
-		log.Printf("Periodic maintenance: error synchronizing live volume listeners: %v", err)
-	}
-
-	enforceVolumeSettings()
-}
-
-func hasConnectedAudioInputDevices() bool {
+func enforceVolumeSettings(source string) {
 	state.mu.RLock()
-	defer state.mu.RUnlock()
-	return len(state.audioInputDevices) > 0
-}
-
-func enforceVolumeSettings() {
-	state.mu.RLock()
-	checkedDevices := make(map[string]string)
+	checkedDevices := make([]audioInputDevice, 0, len(state.audioInputDevices))
 	for _, device := range state.audioInputDevices {
 		if state.deviceStates[device.ID] {
-			checkedDevices[device.ID] = device.Name
+			checkedDevices = append(checkedDevices, device)
 		}
 	}
 	state.mu.RUnlock()
 
-	for deviceID, deviceName := range checkedDevices {
-		if err := setAudioInputLevel(deviceID, targetVolumeLevel); err != nil {
-			log.Printf("Periodic enforcer: error setting audio level to %d%% for device '%s': %v",
-				int(targetVolumeLevel*100), deviceName, err)
-		} else {
-			log.Printf("Periodic enforcer: successfully reapplied %d%% audio level for device '%s'",
-				int(targetVolumeLevel*100), deviceName)
-		}
+	for _, device := range checkedDevices {
+		applyTargetVolumeToDevice(device.ID, device.Name, source)
 	}
 }
 
@@ -645,56 +623,77 @@ func selectedConnectedDeviceIDs() []string {
 }
 
 func syncSelectedVolumeChangeListeners() error {
-	deviceIDs := selectedConnectedDeviceIDs()
-	for index := range deviceIDs {
-		deviceIDs[index] = canonicalizeAudioDeviceID(deviceIDs[index])
-	}
-
-	return systemVolumeChangeListenersSync(uniqueSortedStrings(deviceIDs))
+	return syncVolumeChangeListeners(selectedConnectedDeviceIDs())
 }
 
 func handleVolumeChangeEvent(deviceID string, volume float32, isMuted bool) {
-	deviceID = canonicalizeAudioDeviceID(deviceID)
-	volumePercent := int(volume * 100)
 	deviceName := deviceNameByID(deviceID)
+	volumePercent := int(volume * 100)
+	if volume < 0 {
+		volumePercent = -1
+	}
+
+	if !isDeviceSelected(deviceID) {
+		return
+	}
 
 	if isMuted {
-		log.Printf("[Volume Change Event] Device '%s' is muted (volume setting: %d%%)", deviceName, volumePercent)
+		log.Printf("[Volume Change Event] Device '%s' is muted - clearing mute and restoring max", deviceName)
+	} else if volumePercent >= 0 {
+		log.Printf("[Volume Change Event] Device '%s' input level changed to: %d%%", deviceName, volumePercent)
+	}
+
+	needsReset := isMuted || volume < targetVolumeLevel
+	if !needsReset {
 		return
 	}
 
-	log.Printf("[Volume Change Event] Device '%s' input level changed to: %d%%", deviceName, volumePercent)
+	log.Printf("[Volume Change Event] Detected change on monitored device '%s' - restoring max", deviceName)
+	if volumeResetDelay > 0 {
+		time.Sleep(volumeResetDelay)
+	}
 
-	if volume >= targetVolumeLevel || !isDeviceSelected(deviceID) {
+	if err := ensureInputMaxed(deviceID); err != nil {
+		log.Printf("[Volume Change Event] Error restoring device '%s': %v", deviceName, err)
+	} else {
+		log.Printf("[Volume Change Event] Successfully restored device '%s'", deviceName)
+	}
+
+	go verifyVolumeResetAfterDelay(deviceID, deviceName)
+}
+
+func verifyVolumeResetAfterDelay(deviceID string, deviceName string) {
+	if volumeResetVerificationDelay <= 0 {
 		return
 	}
 
-	log.Printf("[Volume Change Event] Detected change on monitored device '%s' - resetting to 100%%", deviceName)
-	asyncRunner(func() {
-		if volumeResetDelay > 0 {
-			time.Sleep(volumeResetDelay)
-		}
+	time.Sleep(volumeResetVerificationDelay)
 
-		if err := setAudioInputLevel(deviceID, targetVolumeLevel); err != nil {
-			log.Printf("[Volume Change Event] Error resetting device '%s' to 100%%: %v", deviceName, err)
-		} else {
-			log.Printf("[Volume Change Event] Successfully reset device '%s' to 100%%", deviceName)
-		}
-	})
+	if !isDeviceSelected(deviceID) {
+		return
+	}
+
+	level, err := getAudioInputLevel(deviceID)
+	if err == nil && level >= int(targetVolumeLevel*100) {
+		return
+	}
+
+	if err != nil {
+		log.Printf("[Volume Change Event] Could not verify reset for device '%s': %v", deviceName, err)
+	} else {
+		log.Printf("[Volume Change Event] Device '%s' is still at %d%% after reset - applying follow-up reset", deviceName, level)
+	}
+
+	if err := ensureInputMaxed(deviceID); err != nil {
+		log.Printf("[Volume Change Event] Follow-up reset failed for device '%s': %v", deviceName, err)
+	} else {
+		log.Printf("[Volume Change Event] Follow-up reset succeeded for device '%s'", deviceName)
+	}
 }
 
 func handleAudioHardwareChangeEvent() {
 	log.Println("[Audio Hardware Event] Detected device topology or default input change")
-
-	if err := refreshAudioInputDevices(); err != nil {
-		log.Printf("[Audio Hardware Event] Error refreshing audio devices: %v", err)
-	}
-
-	if err := syncSelectedVolumeChangeListeners(); err != nil {
-		log.Printf("[Audio Hardware Event] Error synchronizing live volume listeners: %v", err)
-	}
-
-	enforceVolumeSettings()
+	reconcile("[Audio Hardware Event]")
 }
 
 func applyTargetVolumeToDevice(deviceID string, deviceName string, source string) {
@@ -704,13 +703,40 @@ func applyTargetVolumeToDevice(deviceID string, deviceName string, source string
 		log.Printf("%s: audio input level for device '%s': %d%%", source, deviceName, level)
 	}
 
-	if err := setAudioInputLevel(deviceID, targetVolumeLevel); err != nil {
-		log.Printf("%s: error setting audio level to %d%% for device '%s': %v",
-			source, int(targetVolumeLevel*100), deviceName, err)
+	if err := ensureInputMaxed(deviceID); err != nil {
+		log.Printf("%s: error ensuring max input for device '%s': %v", source, deviceName, err)
 	} else {
-		log.Printf("%s: successfully set audio level to %d%% for device '%s'",
-			source, int(targetVolumeLevel*100), deviceName)
+		log.Printf("%s: successfully maxed input for device '%s'", source, deviceName)
 	}
+}
+
+func updateTrayStatus() {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+
+	selected := 0
+	uncontrollable := 0
+	for _, device := range state.audioInputDevices {
+		if !state.deviceStates[device.ID] {
+			continue
+		}
+		selected++
+		if !device.SupportsVolumeControl {
+			uncontrollable++
+		}
+	}
+
+	tooltip := "MicMaxer"
+	switch {
+	case selected == 0:
+		tooltip = "MicMaxer — no mics selected"
+	case uncontrollable > 0:
+		tooltip = fmt.Sprintf("MicMaxer — %d selected, %d without software gain control", selected, uncontrollable)
+	default:
+		tooltip = fmt.Sprintf("MicMaxer — %d mic(s) locked at max", selected)
+	}
+
+	systemTray.SetTooltip(tooltip)
 }
 
 func uniqueSortedStrings(values []string) []string {
