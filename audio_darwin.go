@@ -11,6 +11,8 @@ import "C"
 import (
 	"fmt"
 	"log"
+	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -53,15 +55,51 @@ var (
 	}
 )
 
+var volumeChangeDebounce = 25 * time.Millisecond
+
+var (
+	volumeDebounceMu      sync.Mutex
+	volumeDebouncePending = map[string]volumeDebounceState{}
+)
+
+type volumeDebounceState struct {
+	volume float32
+	muted  bool
+	timer  *time.Timer
+}
+
 //export goVolumeChangeCallback
 func goVolumeChangeCallback(deviceUID *C.char, volume C.float, muted C.int) {
 	dispatchVolumeChangeEvent(C.GoString(deviceUID), float32(volume), int(muted) != 0)
 }
 
 func dispatchVolumeChangeEvent(deviceID string, volume float32, isMuted bool) {
-	asyncRunner(func() {
-		handleVolumeChangeEvent(deviceID, volume, isMuted)
+	if volumeChangeDebounce <= 0 {
+		asyncRunner(func() {
+			handleVolumeChangeEvent(deviceID, volume, isMuted)
+		})
+		return
+	}
+
+	volumeDebounceMu.Lock()
+	state, exists := volumeDebouncePending[deviceID]
+	if exists {
+		state.timer.Stop()
+	}
+	state.volume = volume
+	state.muted = isMuted
+	state.timer = time.AfterFunc(volumeChangeDebounce, func() {
+		volumeDebounceMu.Lock()
+		pending := volumeDebouncePending[deviceID]
+		delete(volumeDebouncePending, deviceID)
+		volumeDebounceMu.Unlock()
+
+		asyncRunner(func() {
+			handleVolumeChangeEvent(deviceID, pending.volume, pending.muted)
+		})
 	})
+	volumeDebouncePending[deviceID] = state
+	volumeDebounceMu.Unlock()
 }
 
 //export goAudioHardwareChangeCallback

@@ -63,6 +63,10 @@ func TestRegisterVolumeChangeListenerError(t *testing.T) {
 func TestGoVolumeChangeCallbackUsesAsyncRunner(t *testing.T) {
 	setupTestGlobals(t)
 
+	oldDebounce := volumeChangeDebounce
+	volumeChangeDebounce = 0
+	t.Cleanup(func() { volumeChangeDebounce = oldDebounce })
+
 	state.deviceStates["selected-device"] = true
 
 	goVolumeChangeCallback := dispatchVolumeChangeEvent

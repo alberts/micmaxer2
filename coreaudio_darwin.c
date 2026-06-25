@@ -1,6 +1,7 @@
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,6 +13,7 @@ extern void goVolumeChangeCallback(char *device_uid, float volume, int muted);
 extern void goAudioHardwareChangeCallback(void);
 
 static pthread_mutex_t listener_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int suppress_volume_callbacks = 0;
 static AudioDeviceID *monitored_device_ids = NULL;
 static size_t monitored_device_count = 0;
 static int hardware_listener_registered = 0;
@@ -413,8 +415,10 @@ int coreaudio_ensure_input_maxed(const char *device_uid, float volume) {
         return -1;
     }
 
+    atomic_fetch_add(&suppress_volume_callbacks, 1);
     int volume_result = write_input_volume_scalar(device_id, volume);
     clear_input_mute(device_id);
+    atomic_fetch_sub(&suppress_volume_callbacks, 1);
 
     float current_volume = 0.0f;
     int muted = 0;
@@ -531,6 +535,10 @@ static OSStatus volume_change_listener(
     (void)addresses;
     (void)client_data;
 
+    if (atomic_load(&suppress_volume_callbacks) > 0) {
+        return noErr;
+    }
+
     char *device_uid = copy_device_uid((AudioDeviceID)object_id);
     if (device_uid == NULL) {
         return noErr;
@@ -565,6 +573,8 @@ static int add_volume_listeners(AudioDeviceID device_id) {
     };
 
     int registered = 0;
+    int volume_registered = 0;
+    int mute_registered = 0;
     for (UInt32 element = 0; element <= MAX_VOLUME_ELEMENTS; element++) {
         volume_address.mElement = element;
         mute_address.mElement = element;
@@ -575,27 +585,30 @@ static int add_volume_listeners(AudioDeviceID device_id) {
             continue;
         }
 
-        if (has_volume) {
+        if (has_volume && !volume_registered) {
             if (AudioObjectAddPropertyListener(
                     device_id, &volume_address, volume_change_listener, NULL) != noErr) {
                 return -2;
             }
+            volume_registered = 1;
             registered = 1;
         }
 
-        if (has_mute) {
+        if (has_mute && !mute_registered) {
             if (AudioObjectAddPropertyListener(
                     device_id, &mute_address, volume_change_listener, NULL) != noErr) {
-                if (has_volume) {
+                if (volume_registered) {
                     AudioObjectRemovePropertyListener(
                         device_id, &volume_address, volume_change_listener, NULL);
                 }
                 return -3;
             }
+            mute_registered = 1;
             registered = 1;
         }
     }
 
+    (void)registered;
     return 0;
 }
 

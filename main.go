@@ -171,12 +171,16 @@ var (
 )
 
 func main() {
+	initTraceLogging()
+
 	for _, arg := range os.Args[1:] {
 		if arg == "-diag" {
 			runDiag()
 			return
 		}
 	}
+
+	traceEvent("startup pid=%d", os.Getpid())
 
 	if err := refreshAudioInputDevices(); err != nil {
 		log.Printf("Error scanning audio input devices: %v", err)
@@ -259,6 +263,8 @@ func onExit() {
 func reconcile(reason string) {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
+
+	traceEvent("reconcile reason=%q monitored=%v", reason, selectedMonitoredDeviceIDs())
 
 	if err := refreshAudioInputDevices(); err != nil {
 		log.Printf("%s: error refreshing audio devices: %v", reason, err)
@@ -655,6 +661,10 @@ func handleVolumeChangeEvent(deviceID string, volume float32, isMuted bool) {
 	if volume < 0 {
 		volumePercent = -1
 	}
+
+	traceEvent("volume_event device=%q name=%q vol=%d%% muted=%v selected=%v needs_reset=%v",
+		deviceID, deviceName, volumePercent, isMuted, isDeviceSelected(deviceID),
+		isMuted || volume < targetVolumeLevel)
 
 	if !isDeviceSelected(deviceID) {
 		return
