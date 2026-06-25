@@ -333,12 +333,11 @@ static int write_input_volume_scalar(AudioDeviceID device_id, float volume) {
         }
 
         Boolean settable = false;
-        if (!AudioObjectIsPropertySettable(device_id, &address, &settable) || !settable) {
-            continue;
-        }
+        AudioObjectIsPropertySettable(device_id, &address, &settable);
 
-        if (AudioObjectSetPropertyData(
-                device_id, &address, 0, NULL, sizeof(Float32), &volume_value) == noErr) {
+        OSStatus status = AudioObjectSetPropertyData(
+            device_id, &address, 0, NULL, sizeof(Float32), &volume_value);
+        if (status == noErr) {
             changed = 1;
         }
     }
@@ -363,9 +362,7 @@ static int clear_input_mute(AudioDeviceID device_id) {
         }
 
         Boolean settable = false;
-        if (!AudioObjectIsPropertySettable(device_id, &address, &settable) || !settable) {
-            continue;
-        }
+        AudioObjectIsPropertySettable(device_id, &address, &settable);
 
         if (AudioObjectSetPropertyData(
                 device_id, &address, 0, NULL, sizeof(UInt32), &unmuted) == noErr) {
@@ -599,7 +596,7 @@ static int add_volume_listeners(AudioDeviceID device_id) {
         }
     }
 
-    return registered ? 0 : -2;
+    return 0;
 }
 
 static void remove_volume_listeners(AudioDeviceID device_id) {

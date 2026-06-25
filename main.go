@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -170,6 +171,13 @@ var (
 )
 
 func main() {
+	for _, arg := range os.Args[1:] {
+		if arg == "-diag" {
+			runDiag()
+			return
+		}
+	}
+
 	if err := refreshAudioInputDevices(); err != nil {
 		log.Printf("Error scanning audio input devices: %v", err)
 	}
@@ -622,8 +630,23 @@ func selectedConnectedDeviceIDs() []string {
 	return deviceIDs
 }
 
+func selectedMonitoredDeviceIDs() []string {
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+
+	deviceIDs := make([]string, 0, len(state.audioInputDevices))
+	for _, device := range state.audioInputDevices {
+		if state.deviceStates[device.ID] && device.SupportsVolumeControl {
+			deviceIDs = append(deviceIDs, device.ID)
+		}
+	}
+
+	sort.Strings(deviceIDs)
+	return deviceIDs
+}
+
 func syncSelectedVolumeChangeListeners() error {
-	return syncVolumeChangeListeners(selectedConnectedDeviceIDs())
+	return syncVolumeChangeListeners(selectedMonitoredDeviceIDs())
 }
 
 func handleVolumeChangeEvent(deviceID string, volume float32, isMuted bool) {
