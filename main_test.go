@@ -153,7 +153,7 @@ func setupTestGlobals(t *testing.T) {
 	oldState := state
 	oldDeviceScanner := systemDeviceScanner
 	oldInputLevelGetter := systemInputLevelGetter
-	oldInputLevelSetter := systemInputLevelSetter
+	oldEnsureInputMaxed := systemEnsureInputMaxed
 	oldCheckedDevicesSaver := systemCheckedDevicesSaver
 	oldCheckedDevicesLoader := systemCheckedDevicesLoader
 	oldVolumeChangeListenersSync := systemVolumeChangeListenersSync
@@ -166,14 +166,15 @@ func setupTestGlobals(t *testing.T) {
 	oldPeriodicTickerFactory := periodicTickerFactory
 	oldPeriodicEnforcerStarter := periodicEnforcerStarter
 	oldAsyncRunner := asyncRunner
+	oldVolumeResetVerificationDelay := volumeResetVerificationDelay
 
 	state = newAudioState()
 	systemDeviceScanner = func() ([]audioInputDevice, error) { return nil, nil }
 	systemInputLevelGetter = func(string) (int, error) { return 50, nil }
-	systemInputLevelSetter = func(string, float32) error { return nil }
+	systemEnsureInputMaxed = func(string, float32) error { return nil }
 	systemCheckedDevicesSaver = func([]string) {}
 	systemCheckedDevicesLoader = func() ([]string, error) { return nil, nil }
-	systemVolumeChangeListenersSync = func([]string) error { return nil }
+	systemVolumeChangeListenersSync = func() error { return nil }
 	systemVolumeChangeListenersStop = func() error { return nil }
 	systemAudioHardwareListenerStart = func() error { return nil }
 	systemAudioHardwareListenerStop = func() error { return nil }
@@ -183,12 +184,13 @@ func setupTestGlobals(t *testing.T) {
 	periodicTickerFactory = func(time.Duration) periodicTicker { return newFakePeriodicTicker() }
 	periodicEnforcerStarter = func() {}
 	asyncRunner = func(fn func()) { fn() }
+	volumeResetVerificationDelay = 0
 
 	t.Cleanup(func() {
 		state = oldState
 		systemDeviceScanner = oldDeviceScanner
 		systemInputLevelGetter = oldInputLevelGetter
-		systemInputLevelSetter = oldInputLevelSetter
+		systemEnsureInputMaxed = oldEnsureInputMaxed
 		systemCheckedDevicesSaver = oldCheckedDevicesSaver
 		systemCheckedDevicesLoader = oldCheckedDevicesLoader
 		systemVolumeChangeListenersSync = oldVolumeChangeListenersSync
@@ -201,6 +203,7 @@ func setupTestGlobals(t *testing.T) {
 		periodicTickerFactory = oldPeriodicTickerFactory
 		periodicEnforcerStarter = oldPeriodicEnforcerStarter
 		asyncRunner = oldAsyncRunner
+		volumeResetVerificationDelay = oldVolumeResetVerificationDelay
 	})
 }
 
@@ -232,14 +235,14 @@ func TestMainStartsServicesAndRunsTray(t *testing.T) {
 	}
 
 	var setCalls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		setCalls = append(setCalls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
 
 	var syncedIDs []string
-	systemVolumeChangeListenersSync = func(deviceIDs []string) error {
-		syncedIDs = append([]string(nil), deviceIDs...)
+	systemVolumeChangeListenersSync = func() error {
+		syncedIDs = selectedConnectedDeviceIDs()
 		return nil
 	}
 
@@ -260,7 +263,10 @@ func TestMainStartsServicesAndRunsTray(t *testing.T) {
 		t.Fatalf("expected selected device state to be restored during startup")
 	}
 
-	expectedSetCalls := []levelSetCall{{deviceID: "selected", volume: targetVolumeLevel}}
+	expectedSetCalls := []levelSetCall{
+		{deviceID: "selected", volume: targetVolumeLevel},
+		{deviceID: "selected", volume: targetVolumeLevel},
+	}
 	if !reflect.DeepEqual(setCalls, expectedSetCalls) {
 		t.Fatalf("unexpected startup setter calls: got %#v want %#v", setCalls, expectedSetCalls)
 	}
@@ -289,7 +295,7 @@ func TestMainContinuesWhenStartupListenersFail(t *testing.T) {
 	tray := &fakeTrayApp{}
 	systemTray = tray
 
-	systemVolumeChangeListenersSync = func([]string) error {
+	systemVolumeChangeListenersSync = func() error {
 		return assertError("listener boom")
 	}
 	systemAudioHardwareListenerStart = func() error {
@@ -332,7 +338,7 @@ func TestOnReadyBuildsTrayMenuAndHandlesQuitClick(t *testing.T) {
 		t.Fatalf("unexpected tray title: %q", tray.title)
 	}
 
-	if tray.tooltip != "MicMaxer" {
+	if tray.tooltip != "MicMaxer — no mics selected" {
 		t.Fatalf("unexpected tray tooltip: %q", tray.tooltip)
 	}
 
@@ -379,9 +385,9 @@ func TestScanSystemAudioInputDevicesSortsCopy(t *testing.T) {
 	setupTestGlobals(t)
 
 	source := []audioInputDevice{
-		{ID: "2", Name: "Zulu", IsDefault: false},
-		{ID: legacyBuiltInMicID, Name: "Bravo", IsDefault: true},
-		{ID: "3", Name: "Alpha", IsDefault: false},
+		{ID: "2", Name: "Zulu", IsDefault: false, SupportsVolumeControl: true},
+		{ID: builtInMicUID, Name: "Bravo", IsDefault: true, SupportsVolumeControl: true},
+		{ID: "3", Name: "Alpha", IsDefault: false, SupportsVolumeControl: false},
 	}
 	systemCaptureDeviceScanner = func() ([]audioInputDevice, error) {
 		return source, nil
@@ -393,9 +399,9 @@ func TestScanSystemAudioInputDevicesSortsCopy(t *testing.T) {
 	}
 
 	expected := []audioInputDevice{
-		{ID: builtInMicUID, Name: "Bravo", IsDefault: true},
-		{ID: "3", Name: "Alpha", IsDefault: false},
-		{ID: "2", Name: "Zulu", IsDefault: false},
+		{ID: builtInMicUID, Name: "Bravo", IsDefault: true, SupportsVolumeControl: true},
+		{ID: "3", Name: "Alpha", IsDefault: false, SupportsVolumeControl: false},
+		{ID: "2", Name: "Zulu", IsDefault: false, SupportsVolumeControl: true},
 	}
 	if !reflect.DeepEqual(got, expected) {
 		t.Fatalf("unexpected sorted devices: got %#v want %#v", got, expected)
@@ -407,12 +413,12 @@ func TestScanSystemAudioInputDevicesSortsCopy(t *testing.T) {
 	}
 }
 
-func TestCanonicalizeAudioDeviceID(t *testing.T) {
-	if got := canonicalizeAudioDeviceID(legacyBuiltInMicID); got != builtInMicUID {
+func TestNormalizeLegacyDeviceID(t *testing.T) {
+	if got := normalizeLegacyDeviceID(legacyBuiltInMicID); got != builtInMicUID {
 		t.Fatalf("expected legacy malgo ID to normalize to Core Audio UID, got %q", got)
 	}
 
-	if got := canonicalizeAudioDeviceID("not-hex"); got != "not-hex" {
+	if got := normalizeLegacyDeviceID("not-hex"); got != "not-hex" {
 		t.Fatalf("expected non-hex device ID to pass through, got %q", got)
 	}
 }
@@ -427,8 +433,8 @@ func TestSyncDeviceMenuAddsUpdatesAndHidesItems(t *testing.T) {
 	slotThree := newFakeTrayMenuItem("", "Click to toggle")
 	state.deviceMenuSlots = []trayMenuItem{slotOne, slotTwo, slotThree}
 	state.audioInputDevices = []audioInputDevice{
-		{ID: "one", Name: "One Mic", IsDefault: true},
-		{ID: "two", Name: "Two Mic", IsDefault: false},
+		{ID: "one", Name: "One Mic", IsDefault: true, SupportsVolumeControl: true},
+		{ID: "two", Name: "Two Mic", IsDefault: false, SupportsVolumeControl: true},
 	}
 	state.deviceStates["one"] = true
 
@@ -490,7 +496,7 @@ func TestSyncDeviceMenuAddsUpdatesAndHidesItems(t *testing.T) {
 func TestHandleDeviceMenuClicksProcessesClicks(t *testing.T) {
 	setupTestGlobals(t)
 
-	state.audioInputDevices = []audioInputDevice{{ID: "mic-1", Name: "USB Mic", IsDefault: true}}
+	state.audioInputDevices = []audioInputDevice{{ID: "mic-1", Name: "USB Mic", IsDefault: true, SupportsVolumeControl: true}}
 	item := newFakeTrayMenuItem("USB Mic", "Click to toggle")
 	state.deviceMenuItems["mic-1"] = item
 
@@ -520,7 +526,7 @@ func TestHandleDeviceMenuClicksProcessesClicks(t *testing.T) {
 func TestToggleDeviceStateUpdatesMenuAndSelection(t *testing.T) {
 	setupTestGlobals(t)
 
-	state.audioInputDevices = []audioInputDevice{{ID: "mic-1", Name: "USB Mic", IsDefault: true}}
+	state.audioInputDevices = []audioInputDevice{{ID: "mic-1", Name: "USB Mic", IsDefault: true, SupportsVolumeControl: true}}
 	item := newFakeTrayMenuItem("USB Mic", "Click to toggle")
 
 	var saved [][]string
@@ -529,13 +535,13 @@ func TestToggleDeviceStateUpdatesMenuAndSelection(t *testing.T) {
 	}
 
 	var synced [][]string
-	systemVolumeChangeListenersSync = func(deviceIDs []string) error {
-		synced = append(synced, append([]string(nil), deviceIDs...))
+	systemVolumeChangeListenersSync = func() error {
+		synced = append(synced, selectedConnectedDeviceIDs())
 		return nil
 	}
 
 	var setCalls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		setCalls = append(setCalls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
@@ -565,7 +571,7 @@ func TestToggleDeviceStateUpdatesMenuAndSelection(t *testing.T) {
 		t.Fatalf("unexpected saved state snapshots: got %#v want %#v", saved, expectedSaved)
 	}
 
-	expectedSynced := [][]string{{"mic-1"}, nil}
+	expectedSynced := [][]string{{"mic-1"}, {}}
 	if !reflect.DeepEqual(synced, expectedSynced) {
 		t.Fatalf("unexpected synced state snapshots: got %#v want %#v", synced, expectedSynced)
 	}
@@ -588,7 +594,7 @@ func TestLoadAndApplyDeviceStatesPreservesDisconnectedSelections(t *testing.T) {
 	}
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
@@ -621,12 +627,12 @@ func TestEnforceVolumeSettingsOnlyAppliesToConnectedCheckedDevices(t *testing.T)
 	state.deviceStates["two"] = false
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
 
-	enforceVolumeSettings()
+	enforceVolumeSettings("test")
 
 	expectedCalls := []levelSetCall{{deviceID: "one", volume: targetVolumeLevel}}
 	if !reflect.DeepEqual(calls, expectedCalls) {
@@ -640,7 +646,7 @@ func TestHandleVolumeChangeEventResetsSelectedDevice(t *testing.T) {
 	state.deviceStates["selected-device"] = true
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
@@ -653,13 +659,44 @@ func TestHandleVolumeChangeEventResetsSelectedDevice(t *testing.T) {
 	}
 }
 
+func TestHandleVolumeChangeEventRunsFollowUpResetWhenStillLow(t *testing.T) {
+	setupTestGlobals(t)
+
+	state.deviceStates["selected-device"] = true
+	volumeResetVerificationDelay = time.Millisecond
+
+	systemInputLevelGetter = func(string) (int, error) {
+		return 42, nil
+	}
+
+	var calls []levelSetCall
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
+		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
+		return nil
+	}
+
+	handleVolumeChangeEvent("selected-device", 0.42, false)
+
+	waitForCondition(t, "follow-up volume reset", func() bool {
+		return len(calls) == 2
+	})
+
+	expectedCalls := []levelSetCall{
+		{deviceID: "selected-device", volume: targetVolumeLevel},
+		{deviceID: "selected-device", volume: targetVolumeLevel},
+	}
+	if !reflect.DeepEqual(calls, expectedCalls) {
+		t.Fatalf("unexpected setter calls: got %#v want %#v", calls, expectedCalls)
+	}
+}
+
 func TestHandleVolumeChangeEventIgnoresUnselectedDevice(t *testing.T) {
 	setupTestGlobals(t)
 
 	state.deviceStates["other-device"] = true
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
@@ -671,21 +708,22 @@ func TestHandleVolumeChangeEventIgnoresUnselectedDevice(t *testing.T) {
 	}
 }
 
-func TestHandleVolumeChangeEventIgnoresMutedDevice(t *testing.T) {
+func TestHandleVolumeChangeEventUnmutesMutedDevice(t *testing.T) {
 	setupTestGlobals(t)
 
 	state.deviceStates["selected-device"] = true
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
 
 	handleVolumeChangeEvent("selected-device", 0.10, true)
 
-	if len(calls) != 0 {
-		t.Fatalf("expected no reset for muted device, got %#v", calls)
+	expectedCalls := []levelSetCall{{deviceID: "selected-device", volume: targetVolumeLevel}}
+	if !reflect.DeepEqual(calls, expectedCalls) {
+		t.Fatalf("expected muted device to be restored, got %#v", calls)
 	}
 }
 
@@ -726,13 +764,13 @@ func TestStartPeriodicVolumeEnforcerRunsMaintenanceAndStops(t *testing.T) {
 	state.deviceStates["selected"] = true
 
 	syncedIDsCh := make(chan []string, 1)
-	systemVolumeChangeListenersSync = func(deviceIDs []string) error {
-		syncedIDsCh <- append([]string(nil), deviceIDs...)
+	systemVolumeChangeListenersSync = func() error {
+		syncedIDsCh <- selectedConnectedDeviceIDs()
 		return nil
 	}
 
 	setCallsCh := make(chan levelSetCall, 1)
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		setCallsCh <- levelSetCall{deviceID: deviceID, volume: volume}
 		return nil
 	}
@@ -827,7 +865,7 @@ func TestStartPeriodicVolumeEnforcerReplacesExistingRunner(t *testing.T) {
 	})
 }
 
-func TestPerformPeriodicMaintenanceSyncsListenersAndReappliesVolume(t *testing.T) {
+func TestReconcileSyncsListenersAndReappliesVolume(t *testing.T) {
 	setupTestGlobals(t)
 
 	systemDeviceScanner = func() ([]audioInputDevice, error) {
@@ -840,18 +878,18 @@ func TestPerformPeriodicMaintenanceSyncsListenersAndReappliesVolume(t *testing.T
 	state.deviceStates["missing"] = true
 
 	var syncedIDs []string
-	systemVolumeChangeListenersSync = func(deviceIDs []string) error {
-		syncedIDs = append([]string(nil), deviceIDs...)
+	systemVolumeChangeListenersSync = func() error {
+		syncedIDs = selectedConnectedDeviceIDs()
 		return nil
 	}
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
 
-	performPeriodicMaintenance()
+	reconcile("Periodic maintenance")
 
 	expectedSyncedIDs := []string{"selected"}
 	if !reflect.DeepEqual(syncedIDs, expectedSyncedIDs) {
@@ -864,7 +902,7 @@ func TestPerformPeriodicMaintenanceSyncsListenersAndReappliesVolume(t *testing.T
 	}
 }
 
-func TestPerformPeriodicMaintenanceContinuesAfterErrors(t *testing.T) {
+func TestReconcileContinuesAfterErrors(t *testing.T) {
 	setupTestGlobals(t)
 
 	state.audioInputDevices = []audioInputDevice{{ID: "selected", Name: "Selected Mic", IsDefault: true}}
@@ -872,17 +910,17 @@ func TestPerformPeriodicMaintenanceContinuesAfterErrors(t *testing.T) {
 	systemDeviceScanner = func() ([]audioInputDevice, error) {
 		return nil, assertError("scan boom")
 	}
-	systemVolumeChangeListenersSync = func([]string) error {
+	systemVolumeChangeListenersSync = func() error {
 		return assertError("listener boom")
 	}
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
 
-	performPeriodicMaintenance()
+	reconcile("Periodic maintenance")
 
 	expectedCalls := []levelSetCall{{deviceID: "selected", volume: targetVolumeLevel}}
 	if !reflect.DeepEqual(calls, expectedCalls) {
@@ -911,12 +949,19 @@ func TestSaveDeviceStatesSavesSortedCheckedDevices(t *testing.T) {
 }
 
 func TestGetDeviceMenuTitle(t *testing.T) {
-	if got := getDeviceMenuTitle("Mic", true); got != "✓ Mic" {
+	controllable := audioInputDevice{Name: "Mic", SupportsVolumeControl: true}
+	fixedGain := audioInputDevice{Name: "Headset", SupportsVolumeControl: false}
+
+	if got := getDeviceMenuTitle(controllable, true); got != "✓ Mic" {
 		t.Fatalf("unexpected enabled title: %q", got)
 	}
 
-	if got := getDeviceMenuTitle("Mic", false); got != "   Mic" {
+	if got := getDeviceMenuTitle(controllable, false); got != "   Mic" {
 		t.Fatalf("unexpected disabled title: %q", got)
+	}
+
+	if got := getDeviceMenuTitle(fixedGain, true); got != "✓ Headset (fixed gain)" {
+		t.Fatalf("unexpected fixed-gain title: %q", got)
 	}
 }
 
@@ -968,19 +1013,6 @@ func TestDeviceNameByID(t *testing.T) {
 	}
 }
 
-func TestHasConnectedAudioInputDevices(t *testing.T) {
-	setupTestGlobals(t)
-
-	if hasConnectedAudioInputDevices() {
-		t.Fatalf("expected no connected devices in empty state")
-	}
-
-	state.audioInputDevices = []audioInputDevice{{ID: "one", Name: "One"}}
-	if !hasConnectedAudioInputDevices() {
-		t.Fatalf("expected connected devices to be reported")
-	}
-}
-
 func TestHandleAudioHardwareChangeEventSyncsListenersAndEnforces(t *testing.T) {
 	setupTestGlobals(t)
 
@@ -993,13 +1025,13 @@ func TestHandleAudioHardwareChangeEventSyncsListenersAndEnforces(t *testing.T) {
 	state.deviceStates["selected"] = true
 
 	var syncedIDs []string
-	systemVolumeChangeListenersSync = func(deviceIDs []string) error {
-		syncedIDs = append([]string(nil), deviceIDs...)
+	systemVolumeChangeListenersSync = func() error {
+		syncedIDs = selectedConnectedDeviceIDs()
 		return nil
 	}
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
@@ -1025,12 +1057,12 @@ func TestHandleAudioHardwareChangeEventContinuesAfterErrors(t *testing.T) {
 	systemDeviceScanner = func() ([]audioInputDevice, error) {
 		return nil, assertError("scan boom")
 	}
-	systemVolumeChangeListenersSync = func([]string) error {
+	systemVolumeChangeListenersSync = func() error {
 		return assertError("listener boom")
 	}
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
@@ -1051,7 +1083,7 @@ func TestApplyTargetVolumeToDeviceSetsVolumeEvenIfReadFails(t *testing.T) {
 	}
 
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
@@ -1103,13 +1135,13 @@ func TestSyncSelectedVolumeChangeListenersUsesSelectedConnectedDevices(t *testin
 	state.deviceStates["missing"] = true
 
 	var syncedIDs []string
-	systemVolumeChangeListenersSync = func(deviceIDs []string) error {
-		syncedIDs = append([]string(nil), deviceIDs...)
+	systemVolumeChangeListenersSync = func() error {
+		syncedIDs = selectedConnectedDeviceIDs()
 		return nil
 	}
 
-	if err := syncSelectedVolumeChangeListeners(); err != nil {
-		t.Fatalf("syncSelectedVolumeChangeListeners returned error: %v", err)
+	if err := systemVolumeChangeListenersSync(); err != nil {
+		t.Fatalf("systemVolumeChangeListenersSync returned error: %v", err)
 	}
 
 	expected := []string{"a", "b"}

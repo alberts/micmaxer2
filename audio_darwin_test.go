@@ -1,5 +1,4 @@
 //go:build darwin
-// +build darwin
 
 package main
 
@@ -11,42 +10,30 @@ import (
 func setupDarwinCoreAudioHooks(t *testing.T) {
 	t.Helper()
 
-	oldRegisterVolumeChangeListener := rawRegisterVolumeChangeListener
-	oldClearVolumeChangeListeners := rawClearVolumeChangeListeners
-	oldRegisterAudioHardwareListener := rawRegisterAudioHardwareListener
-	oldUnregisterAudioHardwareListener := rawUnregisterAudioHardwareListener
-	oldCopyDefaultInputDeviceID := rawCopyDefaultInputDeviceID
-	oldGetDefaultInputDeviceVolume := rawGetDefaultInputDeviceVolume
-	oldGetInputDeviceVolume := rawGetInputDeviceVolume
-	oldGetDefaultInputDeviceMute := rawGetDefaultInputDeviceMute
-	oldGetInputDeviceMute := rawGetInputDeviceMute
-	oldSetDefaultInputDeviceVolume := rawSetDefaultInputDeviceVolume
-	oldSetInputDeviceVolume := rawSetInputDeviceVolume
+	oldSyncVolumeListeners := rawSyncVolumeListeners
+	oldClearVolumeListeners := rawClearVolumeListeners
+	oldRegisterHardwareListener := rawRegisterHardwareListener
+	oldUnregisterHardwareListener := rawUnregisterHardwareListener
+	oldEnsureInputMaxed := rawEnsureInputMaxed
+	oldGetInputVolumeScalar := rawGetInputVolumeScalar
+	oldGetInputMute := rawGetInputMute
 
-	rawRegisterVolumeChangeListener = func(string) int { return 0 }
-	rawClearVolumeChangeListeners = func() int { return 0 }
-	rawRegisterAudioHardwareListener = func() int { return 0 }
-	rawUnregisterAudioHardwareListener = func() int { return 0 }
-	rawCopyDefaultInputDeviceID = oldCopyDefaultInputDeviceID
-	rawGetDefaultInputDeviceVolume = func() float32 { return 0.5 }
-	rawGetInputDeviceVolume = func(string) float32 { return 0.5 }
-	rawGetDefaultInputDeviceMute = func() int { return 0 }
-	rawGetInputDeviceMute = func(string) int { return 0 }
-	rawSetDefaultInputDeviceVolume = func(float32) int { return 0 }
-	rawSetInputDeviceVolume = func(string, float32) int { return 0 }
+	rawSyncVolumeListeners = func([]string) int { return 0 }
+	rawClearVolumeListeners = func() int { return 0 }
+	rawRegisterHardwareListener = func() int { return 0 }
+	rawUnregisterHardwareListener = func() int { return 0 }
+	rawEnsureInputMaxed = func(string, float32) int { return 0 }
+	rawGetInputVolumeScalar = func(string) float32 { return 0.5 }
+	rawGetInputMute = func(string) int { return 0 }
 
 	t.Cleanup(func() {
-		rawRegisterVolumeChangeListener = oldRegisterVolumeChangeListener
-		rawClearVolumeChangeListeners = oldClearVolumeChangeListeners
-		rawRegisterAudioHardwareListener = oldRegisterAudioHardwareListener
-		rawUnregisterAudioHardwareListener = oldUnregisterAudioHardwareListener
-		rawCopyDefaultInputDeviceID = oldCopyDefaultInputDeviceID
-		rawGetDefaultInputDeviceVolume = oldGetDefaultInputDeviceVolume
-		rawGetInputDeviceVolume = oldGetInputDeviceVolume
-		rawGetDefaultInputDeviceMute = oldGetDefaultInputDeviceMute
-		rawGetInputDeviceMute = oldGetInputDeviceMute
-		rawSetDefaultInputDeviceVolume = oldSetDefaultInputDeviceVolume
-		rawSetInputDeviceVolume = oldSetInputDeviceVolume
+		rawSyncVolumeListeners = oldSyncVolumeListeners
+		rawClearVolumeListeners = oldClearVolumeListeners
+		rawRegisterHardwareListener = oldRegisterHardwareListener
+		rawUnregisterHardwareListener = oldUnregisterHardwareListener
+		rawEnsureInputMaxed = oldEnsureInputMaxed
+		rawGetInputVolumeScalar = oldGetInputVolumeScalar
+		rawGetInputMute = oldGetInputMute
 	})
 }
 
@@ -73,22 +60,34 @@ func TestRegisterVolumeChangeListenerError(t *testing.T) {
 	}
 }
 
-func TestHandleRawVolumeChangeCallbackDelegatesToHandler(t *testing.T) {
+func TestGoVolumeChangeCallbackUsesAsyncRunner(t *testing.T) {
 	setupTestGlobals(t)
 
 	state.deviceStates["selected-device"] = true
 
+	goVolumeChangeCallback := dispatchVolumeChangeEvent
+
+	var asyncCalls int
+	asyncRunner = func(fn func()) {
+		asyncCalls++
+		fn()
+	}
+
 	var calls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		calls = append(calls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
 
-	handleRawVolumeChangeCallback("selected-device", 0.20, 0)
+	goVolumeChangeCallback("selected-device", 0.2, false)
+
+	if asyncCalls != 1 {
+		t.Fatalf("expected async runner to be used once, got %d", asyncCalls)
+	}
 
 	expected := []levelSetCall{{deviceID: "selected-device", volume: targetVolumeLevel}}
 	if !reflect.DeepEqual(calls, expected) {
-		t.Fatalf("unexpected setter calls: got %#v want %#v", calls, expected)
+		t.Fatalf("unexpected ensure calls: got %#v want %#v", calls, expected)
 	}
 }
 
@@ -107,7 +106,7 @@ func TestGoAudioHardwareChangeCallbackUsesAsyncRunner(t *testing.T) {
 	}
 
 	var setCalls []levelSetCall
-	systemInputLevelSetter = func(deviceID string, volume float32) error {
+	systemEnsureInputMaxed = func(deviceID string, volume float32) error {
 		setCalls = append(setCalls, levelSetCall{deviceID: deviceID, volume: volume})
 		return nil
 	}
@@ -133,50 +132,33 @@ func TestSyncVolumeChangeListenersContinuesAfterRegistrationFailure(t *testing.T
 		{ID: "a", Name: "Alpha Mic"},
 	}
 
-	var cleared int
-	rawClearVolumeChangeListeners = func() int {
-		cleared++
-		return 0
-	}
-
-	var registered []string
-	rawRegisterVolumeChangeListener = func(deviceID string) int {
-		registered = append(registered, deviceID)
-		if deviceID == "b" {
+	rawSyncVolumeListeners = func(deviceIDs []string) int {
+		if len(deviceIDs) == 2 {
 			return -2
 		}
 		return 0
 	}
 
 	err := syncVolumeChangeListeners([]string{"b", "a", "b"})
-	if err == nil || err.Error() != "failed to register live listener for device 'Beta Mic': failed to register volume listener" {
+	if err == nil || err.Error() != "failed to register volume listener" {
 		t.Fatalf("unexpected sync error: %v", err)
-	}
-
-	if cleared != 1 {
-		t.Fatalf("expected listeners to be cleared once, got %d", cleared)
-	}
-
-	expectedRegistered := []string{"a", "b"}
-	if !reflect.DeepEqual(registered, expectedRegistered) {
-		t.Fatalf("unexpected registration order: got %#v want %#v", registered, expectedRegistered)
 	}
 }
 
 func TestSyncVolumeChangeListenersReturnsClearError(t *testing.T) {
 	setupDarwinCoreAudioHooks(t)
 
-	rawClearVolumeChangeListeners = func() int { return 1 }
+	rawClearVolumeListeners = func() int { return 1 }
 
-	if err := syncVolumeChangeListeners([]string{"a"}); err == nil || err.Error() != "failed to unregister volume change listeners" {
-		t.Fatalf("unexpected sync error: %v", err)
+	if err := clearVolumeChangeListeners(); err == nil || err.Error() != "failed to unregister volume change listeners" {
+		t.Fatalf("unexpected clear error: %v", err)
 	}
 }
 
 func TestStopVolumeChangeListenersReturnsClearError(t *testing.T) {
 	setupDarwinCoreAudioHooks(t)
 
-	rawClearVolumeChangeListeners = func() int { return 1 }
+	rawClearVolumeListeners = func() int { return 1 }
 
 	if err := stopVolumeChangeListeners(); err == nil || err.Error() != "failed to unregister volume change listeners" {
 		t.Fatalf("unexpected stop error: %v", err)
@@ -193,11 +175,11 @@ func TestStartAudioHardwareListenerErrorMapping(t *testing.T) {
 		{result: 0, want: ""},
 		{result: -1, want: "failed to register device topology listener"},
 		{result: -2, want: "failed to register default input device listener"},
-		{result: 7, want: "unknown error registering audio hardware listener: 7"},
+		{result: 7, want: "unknown error registering audio hardware listener"},
 	}
 
 	for _, tc := range cases {
-		rawRegisterAudioHardwareListener = func() int { return tc.result }
+		rawRegisterHardwareListener = func() int { return tc.result }
 		err := startAudioHardwareListener()
 		if tc.want == "" && err != nil {
 			t.Fatalf("expected nil error for result %d, got %v", tc.result, err)
@@ -211,7 +193,7 @@ func TestStartAudioHardwareListenerErrorMapping(t *testing.T) {
 func TestStopAudioHardwareListenerErrorMapping(t *testing.T) {
 	setupDarwinCoreAudioHooks(t)
 
-	rawUnregisterAudioHardwareListener = func() int { return 1 }
+	rawUnregisterHardwareListener = func() int { return 1 }
 
 	if err := stopAudioHardwareListener(); err == nil || err.Error() != "failed to unregister audio hardware listener" {
 		t.Fatalf("unexpected stop error: %v", err)
@@ -221,30 +203,23 @@ func TestStopAudioHardwareListenerErrorMapping(t *testing.T) {
 func TestGetSystemInputLevelRoutesAndClamps(t *testing.T) {
 	setupDarwinCoreAudioHooks(t)
 
-	rawGetDefaultInputDeviceVolume = func() float32 { return 1.4 }
-	rawGetDefaultInputDeviceMute = func() int { return 0 }
-
-	defaultLevel, err := getSystemInputLevel("")
-	if err != nil {
-		t.Fatalf("unexpected default input level error: %v", err)
-	}
-	if defaultLevel != 100 {
-		t.Fatalf("expected clamped default input level, got %d", defaultLevel)
-	}
-
-	var gotDeviceID string
-	rawGetInputDeviceVolume = func(deviceID string) float32 {
-		gotDeviceID = deviceID
-		return 0.42
-	}
-	rawGetInputDeviceMute = func(string) int { return 1 }
+	rawGetInputVolumeScalar = func(string) float32 { return 1.4 }
+	rawGetInputMute = func(string) int { return 0 }
 
 	level, err := getSystemInputLevel("device-1")
 	if err != nil {
 		t.Fatalf("unexpected device input level error: %v", err)
 	}
-	if gotDeviceID != "device-1" {
-		t.Fatalf("expected device-specific getter call, got %q", gotDeviceID)
+	if level != 100 {
+		t.Fatalf("expected clamped input level, got %d", level)
+	}
+
+	rawGetInputVolumeScalar = func(string) float32 { return 0.42 }
+	rawGetInputMute = func(string) int { return 1 }
+
+	level, err = getSystemInputLevel("device-1")
+	if err != nil {
+		t.Fatalf("unexpected muted device input level error: %v", err)
 	}
 	if level != 0 {
 		t.Fatalf("expected muted device to report 0, got %d", level)
@@ -254,49 +229,15 @@ func TestGetSystemInputLevelRoutesAndClamps(t *testing.T) {
 func TestGetSystemInputLevelReturnsErrorWhenVolumeUnavailable(t *testing.T) {
 	setupDarwinCoreAudioHooks(t)
 
-	rawGetInputDeviceVolume = func(string) float32 { return -1 }
+	rawGetInputVolumeScalar = func(string) float32 { return -1 }
+	rawGetInputMute = func(string) int { return -1 }
 
 	if _, err := getSystemInputLevel("device-1"); err == nil || err.Error() != "failed to get input device volume (device may not support volume control)" {
 		t.Fatalf("unexpected get level error: %v", err)
 	}
 }
 
-func TestSetSystemInputLevelClampsAndRoutes(t *testing.T) {
-	setupDarwinCoreAudioHooks(t)
-
-	var defaultVolume float32
-	rawSetDefaultInputDeviceVolume = func(volume float32) int {
-		defaultVolume = volume
-		return 0
-	}
-
-	if err := setSystemInputLevel("", 1.7); err != nil {
-		t.Fatalf("unexpected default set error: %v", err)
-	}
-	if defaultVolume != 1.0 {
-		t.Fatalf("expected default volume to be clamped to 1.0, got %f", defaultVolume)
-	}
-
-	var deviceID string
-	var deviceVolume float32
-	rawSetInputDeviceVolume = func(id string, volume float32) int {
-		deviceID = id
-		deviceVolume = volume
-		return 0
-	}
-
-	if err := setSystemInputLevel("device-1", -0.5); err != nil {
-		t.Fatalf("unexpected device set error: %v", err)
-	}
-	if deviceID != "device-1" {
-		t.Fatalf("expected device-specific setter call, got %q", deviceID)
-	}
-	if deviceVolume != 0.0 {
-		t.Fatalf("expected device volume to be clamped to 0.0, got %f", deviceVolume)
-	}
-}
-
-func TestSetSystemInputLevelErrorMapping(t *testing.T) {
+func TestEnsureSystemInputMaxedErrorMapping(t *testing.T) {
 	setupDarwinCoreAudioHooks(t)
 
 	cases := []struct {
@@ -306,14 +247,14 @@ func TestSetSystemInputLevelErrorMapping(t *testing.T) {
 		{result: -1, want: "failed to get device"},
 		{result: -2, want: "device doesn't support volume control"},
 		{result: -3, want: "failed to set volume"},
-		{result: 9, want: "unknown error setting volume: 9"},
+		{result: -4, want: "device is still muted"},
 	}
 
 	for _, tc := range cases {
-		rawSetInputDeviceVolume = func(string, float32) int { return tc.result }
-		err := setSystemInputLevel("device-1", 0.5)
+		rawEnsureInputMaxed = func(string, float32) int { return tc.result }
+		err := ensureSystemInputMaxed("device-1", 0.5)
 		if err == nil || err.Error() != tc.want {
-			t.Fatalf("unexpected set error for result %d: got %v want %q", tc.result, err, tc.want)
+			t.Fatalf("unexpected ensure error for result %d: got %v want %q", tc.result, err, tc.want)
 		}
 	}
 }
@@ -341,11 +282,12 @@ func TestCheckedDevicesPreferencesRoundTrip(t *testing.T) {
 }
 
 func TestAudioListenerLifecycle(t *testing.T) {
-	deviceID, err := getDefaultInputDeviceID()
-	if err != nil {
-		t.Skipf("unable to query default input device on this machine: %v", err)
+	devices, err := listSystemAudioInputDevices()
+	if err != nil || len(devices) == 0 {
+		t.Skipf("unable to query input devices on this machine: %v", err)
 	}
 
+	deviceID := devices[0].ID
 	if err := syncVolumeChangeListeners([]string{deviceID}); err != nil {
 		t.Skipf("unable to synchronize volume listeners on this machine: %v", err)
 	}
@@ -372,17 +314,15 @@ func TestAudioHardwareListenerLifecycle(t *testing.T) {
 	}
 }
 
-func TestDefaultInputDeviceQueries(t *testing.T) {
-	deviceID, err := getDefaultInputDeviceID()
+func TestListSystemAudioInputDevicesLive(t *testing.T) {
+	devices, err := listSystemAudioInputDevices()
 	if err != nil {
-		t.Skipf("unable to query default input device on this machine: %v", err)
+		t.Skipf("unable to list input devices on this machine: %v", err)
 	}
 
-	if deviceID == "" {
-		t.Fatalf("expected a non-empty default input device ID")
-	}
-
-	if _, err := getSystemInputLevel(""); err != nil {
-		t.Skipf("unable to query default input level on this machine: %v", err)
+	for _, device := range devices {
+		if device.ID == "" || device.Name == "" {
+			t.Fatalf("expected non-empty device metadata: %#v", device)
+		}
 	}
 }
